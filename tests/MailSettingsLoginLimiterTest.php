@@ -4,7 +4,19 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/../src/MailSettingsLoginLimiter.php';
 
-$statePath = sys_get_temp_dir() . '/mail-settings-login-limiter-test-' . bin2hex(random_bytes(8)) . '.json';
+$testRoot = sys_get_temp_dir() . '/mail-settings-login-limiter-test-' . bin2hex(random_bytes(8));
+mkdir($testRoot, 0700);
+$stateDirectory = $testRoot . '/state';
+$statePath = $stateDirectory . '/limiter.json';
+if (PHP_OS_FAMILY === 'Windows') {
+    try {
+        (new MailSettingsLoginLimiter($statePath))->attempt('pre-provision', static fn (): bool => false, 999);
+        throw new RuntimeException('Expected an unprovisioned Windows state directory to be rejected');
+    } catch (RuntimeException $e) {
+        assertSame('Windows のログイン試行状態保存先を事前に作成してください', $e->getMessage());
+    }
+    mkdir($stateDirectory);
+}
 
 try {
     $limiter = new MailSettingsLoginLimiter($statePath, 3, 60, 120);
@@ -17,6 +29,28 @@ try {
     $mustNotVerify = static fn (): bool => throw new RuntimeException('Blocked attempt reached password verification');
 
     assertSame(failed(1), $limiter->attempt($client, $wrongPassword, 1000));
+    if (PHP_OS_FAMILY !== 'Windows') {
+        clearstatcache(true, $statePath);
+        assertSame(0700, fileperms($stateDirectory) & 0777);
+        assertSame(0600, fileperms($statePath) & 0777);
+    }
+    $stateBeforePreflight = file_get_contents($statePath);
+    $limiter->preflight();
+    assertSame($stateBeforePreflight, file_get_contents($statePath));
+    assertSame([], glob($stateDirectory . '/.preflight-*.json') ?: []);
+    assertSame([], glob($stateDirectory . '/.owner-*') ?: []);
+    if (PHP_OS_FAMILY !== 'Windows') {
+        chmod($statePath, 0644);
+        try {
+            $limiter->preflight();
+            throw new RuntimeException('Expected preflight to reject a non-private existing state file');
+        } catch (RuntimeException $e) {
+            assertSame('ログイン試行状態ファイルが安全ではありません', $e->getMessage());
+        } finally {
+            chmod($statePath, 0600);
+        }
+        assertSame($stateBeforePreflight, file_get_contents($statePath));
+    }
     for ($i = 0; $i < 7; $i++) {
         assertSame(blocked(1), $limiter->attempt($client, $mustNotVerify, 1000));
     }
@@ -38,6 +72,8 @@ try {
     assertSame(succeeded(), $restored->attempt('198.51.100.99', static fn (): bool => true, 1199));
     $state = json_decode((string) file_get_contents($statePath), true, 512, JSON_THROW_ON_ERROR);
     assertSame(false, isset($state['global']));
+    assertSame(blocked(1), $restored->attempt($client, $mustNotVerify, 1199));
+    assertSame(succeeded(), $restored->attempt($client, static fn (): bool => true, 1200));
 
     $distributedLimiter = new MailSettingsLoginLimiter($statePath, 10, 60, 120);
     for ($i = 1; $i <= 60; $i++) {
@@ -63,9 +99,73 @@ try {
     $state = json_decode((string) file_get_contents($statePath), true, 512, JSON_THROW_ON_ERROR);
     assertSame(true, $state['clients'][hash('sha256', '198.51.100.100')]['blocked_until'] >= $finishedAt + 1);
 
+    $invalidStateDirectory = $testRoot . '/invalid-state';
+    $invalidStatePath = $invalidStateDirectory . '/limiter.json';
+    mkdir($invalidStateDirectory, 0700);
+    mkdir($invalidStatePath, 0700);
+    try {
+        (new MailSettingsLoginLimiter($invalidStatePath))->attempt('203.0.113.20', $wrongPassword, 2200);
+        throw new RuntimeException('Expected a non-regular state file to be rejected');
+    } catch (RuntimeException $e) {
+        assertSame('ログイン試行状態ファイルが安全ではありません', $e->getMessage());
+    }
+
+    $targetPath = $testRoot . '/target.env';
+    $symlinkDirectory = $testRoot . '/symlink-state';
+    $symlinkPath = $symlinkDirectory . '/limiter.json';
+    mkdir($symlinkDirectory, 0700);
+    file_put_contents($targetPath, "SECRET=value\n");
+    if (@symlink($targetPath, $symlinkPath)) {
+        $symlinkLimiter = new MailSettingsLoginLimiter($symlinkPath);
+        try {
+            $symlinkLimiter->preflight();
+            throw new RuntimeException('Expected preflight to reject a symlink state file');
+        } catch (RuntimeException $e) {
+            assertSame('ログイン試行状態ファイルが安全ではありません', $e->getMessage());
+        }
+        try {
+            $symlinkLimiter->attempt('203.0.113.20', $wrongPassword, 2200);
+            throw new RuntimeException('Expected symlink state file to be rejected');
+        } catch (RuntimeException $e) {
+            assertSame('ログイン試行状態ファイルが安全ではありません', $e->getMessage());
+        }
+        assertSame("SECRET=value\n", file_get_contents($targetPath));
+    }
+
+    if (PHP_OS_FAMILY !== 'Windows') {
+        $unsafeParent = $testRoot . '/unsafe-parent';
+        mkdir($unsafeParent, 0777);
+        chmod($unsafeParent, 0777);
+        try {
+            (new MailSettingsLoginLimiter($unsafeParent . '/limiter/state.json'))
+                ->attempt('203.0.113.21', $wrongPassword, 2200);
+            throw new RuntimeException('Expected a writable parent directory to be rejected');
+        } catch (RuntimeException $e) {
+            assertSame('ログイン試行状態の親ディレクトリが安全ではありません', $e->getMessage());
+        }
+        rmdir($unsafeParent);
+
+        chmod($statePath, 0644);
+        try {
+            (new MailSettingsLoginLimiter($statePath))->attempt('203.0.113.22', $wrongPassword, 2200);
+            throw new RuntimeException('Expected a non-private state file to be rejected');
+        } catch (RuntimeException $e) {
+            assertSame('ログイン試行状態ファイルが安全ではありません', $e->getMessage());
+        } finally {
+            chmod($statePath, 0600);
+        }
+    }
+
     echo "Mail settings login limiter test passed\n";
 } finally {
     @unlink($statePath);
+    @rmdir($testRoot . '/invalid-state/limiter.json');
+    @rmdir($testRoot . '/invalid-state');
+    @unlink($testRoot . '/symlink-state/limiter.json');
+    @unlink($testRoot . '/target.env');
+    @rmdir($testRoot . '/symlink-state');
+    @rmdir($stateDirectory);
+    @rmdir($testRoot);
 }
 
 function failed(int $delay): array
