@@ -8,12 +8,9 @@ final class MailSettingsLoginLimiter
         private readonly string $statePath,
         private readonly int $maxClientFailures = 5,
         private readonly int $windowSeconds = 900,
-        private readonly int $lockoutSeconds = 900,
-        private readonly int $maxGlobalFailures = 50,
-        private readonly int $globalLockoutSeconds = 60
+        private readonly int $lockoutSeconds = 900
     ) {
-        if ($maxClientFailures < 1 || $windowSeconds < 1 || $lockoutSeconds < 1
-            || $maxGlobalFailures < 1 || $globalLockoutSeconds < 1) {
+        if ($maxClientFailures < 1 || $windowSeconds < 1 || $lockoutSeconds < 1) {
             throw new InvalidArgumentException('Login limiter values must be positive integers');
         }
     }
@@ -21,7 +18,8 @@ final class MailSettingsLoginLimiter
     /** @return array{authenticated: bool, limited: bool, retry_after: int} */
     public function attempt(string $clientKey, callable $verify, ?int $now = null): array
     {
-        // Keep admission, password verification and accounting under the same lock.
+        // Serialize password verification to bound hashing capacity without allowing
+        // one client's failures to deny an independent client access.
         return $this->withState($now, function (array &$state, int $checkedAt) use ($clientKey, $verify, $now): array {
             $clientId = $this->clientId($clientKey);
             $retryAfter = $this->retryAfterFromState($state, $clientId, $checkedAt);
@@ -39,17 +37,12 @@ final class MailSettingsLoginLimiter
             $state = $this->pruneState($state, $failedAt);
             $state['clients'][$clientId] ??= ['failures' => [], 'blocked_until' => 0];
             $state['clients'][$clientId]['failures'][] = $failedAt;
-            $state['global']['failures'][] = $failedAt;
 
             $clientFailures = count($state['clients'][$clientId]['failures']);
             $clientDelay = $clientFailures >= $this->maxClientFailures
                 ? $this->lockoutSeconds
                 : min(2 ** ($clientFailures - 1), 30);
             $state['clients'][$clientId]['blocked_until'] = $failedAt + $clientDelay;
-
-            if (count($state['global']['failures']) >= $this->maxGlobalFailures) {
-                $state['global']['blocked_until'] = $failedAt + $this->globalLockoutSeconds;
-            }
 
             return [
                 'authenticated' => false,
@@ -66,10 +59,9 @@ final class MailSettingsLoginLimiter
 
     private function retryAfterFromState(array $state, string $clientId, int $now): int
     {
-        $blockedUntil = (int) ($state['global']['blocked_until'] ?? 0);
-        if (isset($state['clients'][$clientId])) {
-            $blockedUntil = max($blockedUntil, (int) ($state['clients'][$clientId]['blocked_until'] ?? 0));
-        }
+        $blockedUntil = isset($state['clients'][$clientId])
+            ? (int) ($state['clients'][$clientId]['blocked_until'] ?? 0)
+            : 0;
 
         return max(0, $blockedUntil - $now);
     }
@@ -119,10 +111,6 @@ final class MailSettingsLoginLimiter
     private function pruneState(array $state, int $now): array
     {
         $cutoff = $now - $this->windowSeconds;
-        $global = is_array($state['global'] ?? null) ? $state['global'] : [];
-        $global['failures'] = $this->recentFailures($global['failures'] ?? [], $cutoff);
-        $global['blocked_until'] = max(0, (int) ($global['blocked_until'] ?? 0));
-
         $clients = [];
         foreach (is_array($state['clients'] ?? null) ? $state['clients'] : [] as $clientId => $client) {
             if (!is_string($clientId) || !is_array($client)) {
@@ -135,7 +123,7 @@ final class MailSettingsLoginLimiter
             }
         }
 
-        return ['global' => $global, 'clients' => $clients];
+        return ['clients' => $clients];
     }
 
     /**

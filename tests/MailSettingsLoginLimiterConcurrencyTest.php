@@ -5,10 +5,10 @@ declare(strict_types=1);
 require_once __DIR__ . '/../src/MailSettingsLoginLimiter.php';
 
 if (($argv[1] ?? '') === '--worker') {
-    [$script, $mode, $directory, $client, $globalLimit, $worker] = $argv;
+    [$script, $mode, $directory, $client, $worker] = $argv;
     file_put_contents($directory . '/ready-' . $worker, 'ready');
     waitFor(static fn (): bool => is_file($directory . '/start'));
-    $limiter = new MailSettingsLoginLimiter($directory . '/state.json', 5, 900, 900, (int) $globalLimit, 60);
+    $limiter = new MailSettingsLoginLimiter($directory . '/state.json');
     $result = $limiter->attempt($client, static function () use ($directory, $worker): bool {
         file_put_contents($directory . '/checked-' . $worker, 'checked');
         usleep(100000);
@@ -19,11 +19,11 @@ if (($argv[1] ?? '') === '--worker') {
 }
 
 // Separate processes share only the limiter file, like independent PHP sessions.
-runConcurrent(false, 50, 1);
-runConcurrent(true, 3, 3);
+runConcurrent(false, 1);
+runConcurrent(true, 8);
 echo "Mail settings login limiter concurrency test passed\n";
 
-function runConcurrent(bool $distinctClients, int $globalLimit, int $expectedChecks): void
+function runConcurrent(bool $distinctClients, int $expectedChecks): void
 {
     $directory = sys_get_temp_dir() . '/mail-settings-concurrency-' . bin2hex(random_bytes(8));
     if (!mkdir($directory, 0700)) {
@@ -34,7 +34,7 @@ function runConcurrent(bool $distinctClients, int $globalLimit, int $expectedChe
         for ($i = 0; $i < 8; $i++) {
             $client = $distinctClients ? '203.0.113.' . ($i + 1) : '203.0.113.1';
             $process = proc_open(
-                [PHP_BINARY, __FILE__, '--worker', $directory, $client, (string) $globalLimit, (string) $i],
+                [PHP_BINARY, __FILE__, '--worker', $directory, $client, (string) $i],
                 [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
                 $pipes
             );
@@ -70,7 +70,7 @@ function runConcurrent(bool $distinctClients, int $globalLimit, int $expectedChe
         $state = json_decode((string) file_get_contents($directory . '/state.json'), true, 512, JSON_THROW_ON_ERROR);
         $clientFailures = array_sum(array_map(static fn (array $client): int => count($client['failures']), $state['clients']));
         if ($checks !== $expectedChecks || $admitted !== $checks
-            || count($state['global']['failures']) !== $checks || $clientFailures !== $checks) {
+            || isset($state['global']) || $clientFailures !== $checks) {
             throw new RuntimeException('Concurrent verification bypassed admission or lost failure accounting');
         }
     } finally {
