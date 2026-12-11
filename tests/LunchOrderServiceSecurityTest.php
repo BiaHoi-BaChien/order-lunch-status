@@ -21,20 +21,21 @@ $service = (new ReflectionClass(LunchOrderService::class))->newInstanceWithoutCo
 (new ReflectionProperty(LunchOrderService::class, 'config'))->setValue($service, [
     'lookback_days' => 7,
     'gmail_processed_label_name' => '',
+    'gmail_rejected_label_name' => 'rejected',
 ]);
 $query = (new ReflectionMethod(LunchOrderService::class, 'gmailSearchQuery'))->invoke(
     $service,
     '受付確認',
     'receipt-a@example.com｜receipt-b@example.com'
 );
-assertSame('{from:receipt-a@example.com from:receipt-b@example.com} subject:"受付確認" newer_than:7d', $query);
+assertSame('{from:receipt-a@example.com from:receipt-b@example.com} subject:"受付確認" newer_than:7d -label:"rejected"', $query);
 
 $query = (new ReflectionMethod(LunchOrderService::class, 'gmailSearchQuery'))->invoke(
     $service,
     'KIMURA受付確認',
     ' receipt-a@example.com | | receipt-b@example.com '
 );
-assertSame('{from:receipt-a@example.com from:receipt-b@example.com} subject:"KIMURA受付確認" newer_than:7d', $query);
+assertSame('{from:receipt-a@example.com from:receipt-b@example.com} subject:"KIMURA受付確認" newer_than:7d -label:"rejected"', $query);
 
 echo "LunchOrderService security test passed\n";
 

@@ -13,6 +13,7 @@ final class GmailClient
 {
     public array $queries = [];
     public array $labels = [];
+    public bool $failNextLabel = false;
     public int $qrReads = 0;
 
     public function __construct(public array $messages) {}
@@ -24,9 +25,11 @@ final class GmailClient
         }
         $this->queries[] = [$query, $limit];
         preg_match('/subject:"([^"]+)"/', $query, $subject);
+        preg_match_all('/-label:"([^"]+)"/', $query, $excludedLabels);
         $matches = [];
         foreach ($this->messages as $id => $message) {
-            if (!isset($this->labels[$id]) && str_contains($message['subject'], $subject[1])) {
+            if (!in_array($this->labels[$id] ?? null, $excludedLabels[1], true)
+                && str_contains($message['subject'], $subject[1])) {
                 $matches[] = ['id' => $id, 'threadId' => $id];
             }
         }
@@ -35,7 +38,15 @@ final class GmailClient
 
     public function getMessage(string $id): array { return $this->messages[$id]; }
     public function messageUrl(string $id): string { return 'https://mail.google.com/mail/u/0/#all/' . $id; }
-    public function addLabel(string $id, string $label): void { $this->labels[$id] = $label; }
+    public function addLabel(string $id, string $label): void
+    {
+        if ($this->failNextLabel) {
+            $this->failNextLabel = false;
+            throw new RuntimeException('Simulated Gmail label failure');
+        }
+
+        $this->labels[$id] = $label;
+    }
     public function extractQrImage(string $id, array $message): ?array
     {
         $this->qrReads++;
@@ -108,7 +119,7 @@ assertSame($kimuraUrl, $properties['注文確認メール']['url']);
 assertSame($kimuraUrl, $properties['受付確認メール']['url']);
 assertSame(['kimura' => 'processed'], $gmail->labels);
 assertSame(4, count($gmail->queries));
-assertSame('from:kimura@example.com subject:"ご注文を承りました" newer_than:7d -label:"processed"', $gmail->queries[1][0]);
+assertSame('from:kimura@example.com subject:"ご注文を承りました" newer_than:7d -label:"processed" -label:"rejected"', $gmail->queries[1][0]);
 assertSame(0, count($notion->images));
 
 // QRなしでも、ラベルを外して再実行した同一メールは重複更新しない。
@@ -165,20 +176,20 @@ foreach ([['RAMEN KIMURA', '注文済', 'different'], ['松屋', '受付済', $k
     assertSame(0, $gmail->qrReads);
 }
 
-// 送信元不一致、認証失敗、不正本文、日付レコード欠落は更新もラベル付与もしない。
+// 送信元不一致と認証失敗は拒否ラベルを付け、本文・日付エラーは再試行できるようラベルを付けない。
 $unauthenticated = $kimuraMail;
 $unauthenticated['payload']['headers'][1]['value'] = 'mx.google.com; dmarc=fail header.from=example.com';
 foreach ([
-    testMessage('ご注文を承りました', $kimuraBody, 'attacker@example.com'),
-    $unauthenticated,
-    testMessage('ご注文を承りました', str_replace('2026-09-21', '2026-02-30', $kimuraBody), 'kimura@example.com'),
-    testMessage('ご注文を承りました', '日付だけで内容なし', 'kimura@example.com'),
-    testMessage('ご注文を承りました', str_replace('2026-09-21', '2026-09-23', $kimuraBody), 'kimura@example.com'),
-] as $invalidMail) {
+    [testMessage('ご注文を承りました', $kimuraBody, 'attacker@example.com'), true],
+    [$unauthenticated, true],
+    [testMessage('ご注文を承りました', str_replace('2026-09-21', '2026-02-30', $kimuraBody), 'kimura@example.com'), false],
+    [testMessage('ご注文を承りました', '日付だけで内容なし', 'kimura@example.com'), false],
+    [testMessage('ご注文を承りました', str_replace('2026-09-21', '2026-09-23', $kimuraBody), 'kimura@example.com'), false],
+] as [$invalidMail, $rejected]) {
     [$service, $gmail, $notion] = fixture(['kimura' => $invalidMail]);
     assertSame(1, $service->run()['errors']);
     assertSame([], $notion->updates);
-    assertSame([], $gmail->labels);
+    assertSame($rejected ? ['kimura' => 'rejected'] : [], $gmail->labels);
 }
 
 // 松屋も1通で受付済になり、チケット・サイズ・備考と両方のメールURLを登録する。
@@ -209,7 +220,7 @@ assertSame($matsuyaUrl, $properties['注文確認メール']['url']);
 assertSame($matsuyaUrl, $properties['受付確認メール']['url']);
 assertSame(['matsuya-order' => 'processed', 'kimura' => 'processed'], $gmail->labels);
 assertSame(4, count($gmail->queries));
-assertSame('from:matsuya@example.com subject:"' . $matsuyaSubject . '" newer_than:7d -label:"processed"', $gmail->queries[0][0]);
+assertSame('from:matsuya@example.com subject:"' . $matsuyaSubject . '" newer_than:7d -label:"processed" -label:"rejected"', $gmail->queries[0][0]);
 
 // ラベルを外しても同じ松屋メールは重複更新せず、旧受付メールは処理しない。
 $gmail->labels = [];
@@ -239,21 +250,66 @@ foreach ([['松屋', '注文済', 'different'], ['松屋', '受付済', 'differe
     assertSame([], $gmail->labels);
 }
 
-// 松屋の送信元認証・本文検証・対象日付検証を維持する。
+// 松屋も認証拒否だけを隔離し、本文検証・対象日付エラーは再試行可能なままにする。
 $matsuyaUnauthenticated = $matsuyaOrder;
 $matsuyaUnauthenticated['payload']['headers'][1]['value'] = 'mx.google.com; dmarc=fail header.from=example.com';
 foreach ([
-    testMessage($matsuyaSubject, $matsuyaBody, 'attacker@example.com'),
-    $matsuyaUnauthenticated,
-    testMessage($matsuyaSubject, str_replace('2026-09-22', '2026-02-30', $matsuyaBody), 'matsuya@example.com'),
-    testMessage($matsuyaSubject, '日付だけで内容なし', 'matsuya@example.com'),
-    testMessage($matsuyaSubject, str_replace('2026-09-22', '2026-09-23', $matsuyaBody), 'matsuya@example.com'),
-] as $invalidMail) {
+    [testMessage($matsuyaSubject, $matsuyaBody, 'attacker@example.com'), true],
+    [$matsuyaUnauthenticated, true],
+    [testMessage($matsuyaSubject, str_replace('2026-09-22', '2026-02-30', $matsuyaBody), 'matsuya@example.com'), false],
+    [testMessage($matsuyaSubject, '日付だけで内容なし', 'matsuya@example.com'), false],
+    [testMessage($matsuyaSubject, str_replace('2026-09-22', '2026-09-23', $matsuyaBody), 'matsuya@example.com'), false],
+] as [$invalidMail, $rejected]) {
     [$service, $gmail, $notion] = fixture(['matsuya-order' => $invalidMail]);
     assertSame(1, $service->run()['errors']);
     assertSame([], $notion->updates);
-    assertSame([], $gmail->labels);
+    assertSame($rejected ? ['matsuya-order' => 'rejected'] : [], $gmail->labels);
 }
+
+// 認証前候補が処理枠を超えても、拒否メールを隔離しながら後続の正規メールまで走査する。
+[$service, $gmail, $notion] = fixture([
+    'spoofed-from' => testMessage($matsuyaSubject, $matsuyaBody, 'attacker@example.com'),
+    'spoofed-auth' => $matsuyaUnauthenticated,
+    'matsuya-order' => $matsuyaOrder,
+], budget: 3);
+$result = $service->run();
+assertSame(2, $result['errors']);
+assertSame(2, $result['rejected_labeled']);
+assertSame(1, $result['order_confirmation_found']);
+assertSame(1, $result['order_confirmation_success']);
+assertSame([
+    'spoofed-from' => 'rejected',
+    'spoofed-auth' => 'rejected',
+    'matsuya-order' => 'processed',
+], $gmail->labels);
+assertSame(1, count($notion->updates));
+
+// 最初の候補枠を使い切っても、次回は隔離に失敗したメールと正規メールだけを再処理する。
+$backlog = [];
+for ($i = 1; $i <= 10; $i++) {
+    $backlog['unverified-' . $i] = $matsuyaUnauthenticated;
+}
+[$service, $gmail, $notion] = fixture($backlog + ['matsuya-order' => $matsuyaOrder, 'kimura' => $kimuraMail], budget: 3);
+$gmail->failNextLabel = true;
+$notion->failNextUpdate = true;
+$firstRun = $service->run();
+assertSame(0, $firstRun['order_confirmation_found']);
+assertSame(0, count($notion->updates));
+assertSame(9, $firstRun['rejected_labeled']);
+assertSame(1, $firstRun['rejected_label_failures']);
+assertSame(12, $firstRun['errors']);
+assertSame(3, count($firstRun['error_details']));
+assertSame(true, str_contains(implode("\n", $firstRun['error_details']), 'Simulated Gmail label failure'));
+assertSame(true, str_contains(implode("\n", $firstRun['error_details']), 'Simulated Notion failure'));
+
+$secondRun = $service->run();
+assertSame(1, $secondRun['rejected_labeled']);
+assertSame(1, $secondRun['errors']);
+assertSame(1, $secondRun['order_confirmation_success']);
+assertSame(1, $secondRun['receipt_success']);
+assertSame('processed', $gmail->labels['matsuya-order']);
+assertSame('processed', $gmail->labels['kimura']);
+assertSame('rejected', $gmail->labels['unverified-1']);
 
 // チケットが見つからない場合は更新せず、更新失敗時もラベルを付けず再試行できる。
 [$service, $gmail, $notion] = fixture(['matsuya-order' => $matsuyaOrder]);
@@ -285,7 +341,8 @@ foreach ([[$matsuyaOrder, $unauthenticated], [$matsuyaUnauthenticated, $kimuraMa
     assertSame(1, $result['errors']);
     assertSame(1, $result['order_confirmation_success'] + $result['receipt_success']);
     assertSame(1, count($notion->updates));
-    assertSame(1, count($gmail->labels));
+    assertSame(1, $result['rejected_labeled']);
+    assertSame(2, count($gmail->labels));
 }
 
 $kororiSubject = 'おむすびランチ ご注文・お支払いのご案内';
@@ -315,7 +372,7 @@ assertSame($kororiUrl, $properties['注文確認メール']['url']);
 assertSame(false, isset($properties['受付確認メール']));
 assertSame(false, isset($properties['お弁当チケット']));
 assertSame(['korori' => 'processed'], $gmail->labels);
-assertSame('from:korori@example.com subject:"' . $kororiSubject . '" newer_than:7d -label:"processed"', $gmail->queries[2][0]);
+assertSame('from:korori@example.com subject:"' . $kororiSubject . '" newer_than:7d -label:"processed" -label:"rejected"', $gmail->queries[2][0]);
 
 // 同一メールの再処理はスキップし、受付済からも戻さない。
 foreach (['注文済', '受付済'] as $status) {
@@ -354,11 +411,16 @@ $kororiMissingDate = $kororiMail;
 $kororiMissingDate['payload']['body']['data'] = rtrim(strtr(base64_encode(str_replace('11月18日', '11月19日', $kororiBody)), '+/', '-_'), '=');
 $kororiInvalidBody = $kororiMail;
 $kororiInvalidBody['payload']['body']['data'] = base64_encode('入金確認後に確認メールをお送りします。');
-foreach ([$kororiUnauthenticated, $kororiWrongSender, $kororiMissingDate, $kororiInvalidBody] as $invalidMail) {
+foreach ([
+    [$kororiUnauthenticated, true],
+    [$kororiWrongSender, true],
+    [$kororiMissingDate, false],
+    [$kororiInvalidBody, false],
+] as [$invalidMail, $rejected]) {
     [$service, $gmail, $notion] = fixture(['korori' => $invalidMail]);
     assertSame(1, $service->run()['errors']);
     assertSame([], $notion->updates);
-    assertSame([], $gmail->labels);
+    assertSame($rejected ? ['korori' => 'rejected'] : [], $gmail->labels);
     assertSame(0, $gmail->qrReads);
 }
 
@@ -367,7 +429,8 @@ foreach ([$kororiUnauthenticated, $kororiWrongSender, $kororiMissingDate, $koror
 $result = $service->run();
 assertSame(1, $result['errors']);
 assertSame(2, count($notion->updates));
-assertSame(2, count($gmail->labels));
+assertSame(1, $result['rejected_labeled']);
+assertSame(3, count($gmail->labels));
 
 // 検索上限1件でもKORORIに順番が回る。
 [$service, $gmail, $notion] = fixture(['matsuya-order' => $matsuyaOrder, 'kimura' => $kimuraMail, 'korori' => $kororiMail], budget: 1);
@@ -401,7 +464,7 @@ assertSame('注文番号: M261114-0005、合計金額: 72,000 VND', $properties[
 assertSame(['状況' => ['select' => ['name' => '受付済']], '受付確認メール' => ['url' => $kororiReceiptUrl]], $notion->updates[1][1]);
 assertSame(['korori' => 'processed', 'korori-receipt' => 'processed'], $gmail->labels);
 assertSame(1, $gmail->qrReads);
-assertSame(['from:korori@example.com subject:"' . $kororiReceiptSubject . '" newer_than:7d -label:"processed"', 32], $gmail->queries[3]);
+assertSame(['from:korori@example.com subject:"' . $kororiReceiptSubject . '" newer_than:7d -label:"processed" -label:"rejected"', 329], $gmail->queries[3]);
 
 // 既存注文の品名や備考は保持し、同一確認メールは再更新しない。
 $registeredPage = $notion->pages['2026-11-18'];
@@ -441,11 +504,15 @@ $wrongSenderReceipt = $kororiReceipt;
 $wrongSenderReceipt['payload']['headers'][0]['value'] = 'attacker@example.com';
 $missingDateReceipt = $kororiReceipt;
 $missingDateReceipt['payload']['body']['data'] = base64_encode(str_replace('11月18日', '11月19日', $kororiReceiptBody));
-foreach ([$unauthenticatedReceipt, $wrongSenderReceipt, $missingDateReceipt] as $invalidMail) {
+foreach ([
+    [$unauthenticatedReceipt, true],
+    [$wrongSenderReceipt, true],
+    [$missingDateReceipt, false],
+] as [$invalidMail, $rejected]) {
     [$service, $gmail, $notion] = fixture(['korori-receipt' => $invalidMail], ['2026-11-18' => $registeredPage]);
     assertSame(1, $service->run()['errors']);
     assertSame([], $notion->updates);
-    assertSame([], $gmail->labels);
+    assertSame($rejected ? ['korori-receipt' => 'rejected'] : [], $gmail->labels);
     assertSame(0, $gmail->qrReads);
 }
 
@@ -463,7 +530,8 @@ assertSame(1, count($notion->updates));
 $result = $service->run();
 assertSame(1, $result['errors']);
 assertSame(1, $result['receipt_success']);
-assertSame(['korori-receipt' => 'processed'], $gmail->labels);
+assertSame(1, $result['rejected_labeled']);
+assertSame(['invalid-receipt' => 'rejected', 'korori-receipt' => 'processed'], $gmail->labels);
 
 // 少ない処理枠でも注文と確認を順に取り込み、全店舗の合計上限を守る。
 foreach ([1, 2] as $budget) {
@@ -531,9 +599,11 @@ function fixture(array $messages, array $pages = [], int $budget = 100, string $
     $service = new LunchOrderService($gmail, $notion, new MailParser(), new Logger(), [
         'initial_record_days' => 0,
         'gmail_max_messages_per_run' => $budget,
+        'gmail_max_candidates_per_run' => min($budget * 10, 10000),
         'gmail_receipt_turn_path' => $turnPath,
         'lookback_days' => 7,
         'gmail_processed_label_name' => $processedLabel,
+        'gmail_rejected_label_name' => 'rejected',
         'matsuya_mail_order_from' => 'matsuya@example.com',
         'ramen_kimura_mail_order_from' => 'kimura@example.com',
         'korori_mail_order_from' => 'korori@example.com',

@@ -50,7 +50,7 @@ NOTION_TICKET_DATA_SOURCE_ID=
 - おむすび屋KORORIは「おむすびランチ ご注文・お支払いのご案内」メールから、お渡し希望日・店舗・品名・注文番号・合計金額を登録し、`注文済` に更新します。メールURLは `注文確認メール` に記録し、QR画像があればページ本文へ追加します。その後「おむすびランチ お支払い確認のお知らせ」メールを処理すると、日付・店舗・備考の注文番号が一致する `注文済` の注文を `受付済` に更新し、`受付確認メール` に確認メールのURLを記録します。品名・備考・注文確認メールは保持します。注文が見つからない場合や注文番号が異なる場合は更新せずエラーにします。同一メールの再処理はスキップし、既に `受付済` の注文は戻しません。別の注文が同日に登録済みの場合は上書きせずエラーにします。
 - 松屋とおむすび屋KORORIの注文メールの処理件数は注文確認メール、RAMEN KIMURAとKORORIの支払い確認メールの処理件数は注文受付メールに集計します。処理枠は3店舗で等分し、余りの枠は順番に割り当てます（上限1件・2件の場合も全店舗に順番が回ります）。KORORIの枠は注文と支払い確認で分け、注文メールを先に処理し、注文枠が余れば支払い確認に回します。KORORIの枠が1件のときは注文と支払い確認を交互に検索します。枠を使い切った場合は次回以降に処理します。
 - 1件のメールでエラーが出ても、他のメール処理は継続します。
-- 1回の起動で処理対象にするGmailメッセージは `GMAIL_MAX_MESSAGES_PER_RUN`（既定100件）までに制限します。
+- 1回の起動で注文処理に使う枠は `GMAIL_MAX_MESSAGES_PER_RUN`（既定100件）、認証前に調べる候補は `GMAIL_MAX_CANDIDATES_PER_RUN`（既定は処理上限の10倍、最大10,000件）までに制限します。
 - 同じ設置先でバッチが重複起動した場合、後から起動した処理は安全にスキップします。
 
 ## メール解析設定
@@ -73,12 +73,13 @@ MAIL_RAMEN_KIMURA_ORDER_SUBJECT=ご注文を承りました
 MAIL_KORORI_ORDER_FROM=createone.vn@gmail.com
 MAIL_KORORI_ORDER_SUBJECT=おむすびランチ ご注文・お支払いのご案内
 GMAIL_PROCESSED_LABEL_NAME=order-lunch-status-processed
+GMAIL_REJECTED_LABEL_NAME=order-lunch-status-rejected
 MAIL_SETTINGS_PASSWORD_HASH=
 MAIL_MATSUYA_NOTION_PROPERTY_MAPPINGS_JSON=[]
 MAIL_MATSUYA_NOTION_PROPERTY_MAPPINGS_PATH=
 ```
 
-各FROM設定の送信元アドレスは `|` 区切りで複数指定できます。複数指定した場合はOR条件で検索・照合します（全角の `｜` も使用できます）。3店舗の各FROM設定は、Gmail検索だけでなく `From` ヘッダーとGmailのDMARC/DKIM認証結果、または送信元アドレスと完全一致するSPF認証結果の検証にも使用します。`GMAIL_PROCESSED_LABEL_NAME` は処理済みメールへ付けるGmailラベル名です。空にするとラベル付与と検索除外を無効化します。
+各FROM設定の送信元アドレスは `|` 区切りで複数指定できます。複数指定した場合はOR条件で検索・照合します（全角の `｜` も使用できます）。3店舗の各FROM設定は、Gmail検索だけでなく `From` ヘッダーとGmailのDMARC/DKIM認証結果、または送信元アドレスと完全一致するSPF認証結果の検証にも使用します。`GMAIL_PROCESSED_LABEL_NAME` は処理済みメールへ付けるGmailラベル名です。空にすると処理済みラベルの付与と検索除外を無効化します。送信元またはGmail認証に失敗したメールには `GMAIL_REJECTED_LABEL_NAME` を付け、以後の通常検索から除外します。この拒否ラベルは無効化できず、処理済みラベルとは異なる名前が必要です。本文解析、Gmail API、Notion更新などの一時的または処理上のエラーには拒否ラベルを付けず、次回以降に再試行します。
 
 松屋の送信元は既存の `MAIL_MATSUYA_ORDER_FROM` を引き継ぎ、未設定の場合は `matsuyavanphong@gmail.com` を使用します。旧送信元を設定している場合はメール設定画面で変更してください。`MAIL_MATSUYA_ORDER_SUBJECT` が未設定・空、または旧既定値 `フォームにご記入いただきありがとうございます` の場合は、新件名 `【松屋フーズ】お弁当ご注文受付完了のお知らせ` を使用します。件名の前後の空白は除去し、それ以外の独自設定は保持します。旧 `MAIL_MATSUYA_RECEIPT_FROM` / `MAIL_MATSUYA_RECEIPT_SUBJECT` は使用しません。
 
@@ -86,7 +87,7 @@ RAMEN KIMURAの送信元は既存の `MAIL_RAMEN_KIMURA_ORDER_FROM` を引き継
 
 既に処理済みラベルが付いたメールは自動では再検索しません。旧処理で `注文済` になった松屋・RAMEN KIMURAの単一メールを再処理する場合は、そのメールだけ処理済みラベルを外し、`LOOKBACK_DAYS` の検索期間内でバッチを実行してください。同じメールURLなら `受付済` まで更新し、QR画像を重複追加しません。
 
-`GMAIL_PROCESSED_LABEL_NAME` のラベルがGmailに存在しない場合は、初回のラベル付与時に自動作成します。既存の `gmail.readonly` トークンではラベル付与できないため、古い `credentials/gmail_token.json` を削除し、`php gmail_auth.php` を再実行して `gmail.modify` の権限でトークンを作り直してください。
+`GMAIL_PROCESSED_LABEL_NAME` と `GMAIL_REJECTED_LABEL_NAME` のラベルがGmailに存在しない場合は、初回のラベル付与時に自動作成します。既存の `gmail.readonly` トークンではラベル付与できないため、古い `credentials/gmail_token.json` を削除し、`php gmail_auth.php` を再実行して `gmail.modify` の権限でトークンを作り直してください。
 
 松屋の新しい注文確認メールに含まれる追加項目をNotionプロパティへ反映する場合は、`MAIL_MATSUYA_NOTION_PROPERTY_MAPPINGS_JSON` または `MAIL_MATSUYA_NOTION_PROPERTY_MAPPINGS_PATH` でJSON配列を指定します。既存の注文更新payloadは固定のまま維持し、ここで指定した追加プロパティだけを更新に加えます。既存payloadと同じNotionプロパティ名を指定した場合は既存payloadを優先します。
 
@@ -206,15 +207,20 @@ RUN_WINDOW_START_HOUR=9
 RUN_WINDOW_END_HOUR=23
 ```
 
-1回あたりのGmail処理件数は次で制限できます（1〜1000件）。大量の未処理メールがある場合も、次回以降の起動で続きを処理します。
+1回あたりのGmail処理件数は次で制限できます（1〜1000件）。認証前の候補検索上限には、処理上限より大きく10,000件以下の値を指定します。省略時は処理上限の10倍です。送信元認証で拒否したメールは処理枠を消費しません。Gmailの取得エラーなどで認証を完了できなかったメールは1件分を使用し、次回以降に再試行します。候補上限まで正規メールが見つからない場合も、その回に拒否ラベルを付けたメールは次回の検索から外れます。
+
+拒否ラベルが未設定、空文字、空白のみの場合は `order-lunch-status-rejected` を使用します。処理済みラベルと大文字・小文字だけが異なる名前も設定エラーになります。設定を直して隔離済みのメールを再処理する場合は、そのメールの拒否ラベルを外し、検索期間内に再実行してください。
 
 ```env
 GMAIL_MAX_MESSAGES_PER_RUN=100
+GMAIL_MAX_CANDIDATES_PER_RUN=1000
 ```
 
 ## Slack通知
 
 処理結果をSlack Incoming Webhookに通知できます。既定では無効です。
+
+送信元認証の拒否は件数をまとめて通知します。拒否ラベルを付与できなかった場合は最初の失敗理由も通知し、次回以降に再試行します。個別のメールIDと拒否・失敗理由はバッチログで確認できます。注文処理のエラーは従来どおり個別に通知します。
 
 ```env
 SLACK_NOTIFICATION_ENABLED=false

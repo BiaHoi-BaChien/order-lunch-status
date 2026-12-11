@@ -55,6 +55,20 @@ function envString(string $key, string $default): string
     return $value;
 }
 
+function envGmailRejectedLabelName(string $processedLabelName): string
+{
+    $label = trim(envString('GMAIL_REJECTED_LABEL_NAME', ''));
+    if ($label === '') {
+        $label = 'order-lunch-status-rejected';
+    }
+
+    if (preg_match('/\A' . preg_quote($processedLabelName, '/') . '\z/iu', $label) === 1) {
+        throw new RuntimeException('GMAIL_REJECTED_LABEL_NAME は GMAIL_PROCESSED_LABEL_NAME と異なる名前を指定してください');
+    }
+
+    return $label;
+}
+
 function envBool(string $key, bool $default = false): bool
 {
     $value = getenv($key);
@@ -232,7 +246,17 @@ $ramenKimuraMailOrderSubject = trim(envValue('MAIL_RAMEN_KIMURA_ORDER_SUBJECT', 
 if (in_array($ramenKimuraMailOrderSubject, ['', '【お弁当注文確認】'], true)) {
     $ramenKimuraMailOrderSubject = 'ご注文を承りました';
 }
-$gmailProcessedLabelName = envString('GMAIL_PROCESSED_LABEL_NAME', 'order-lunch-status-processed');
+$gmailProcessedLabelName = trim(envString('GMAIL_PROCESSED_LABEL_NAME', 'order-lunch-status-processed'));
+$gmailRejectedLabelName = envGmailRejectedLabelName($gmailProcessedLabelName);
+$gmailMaxMessagesPerRun = envPositiveInt('GMAIL_MAX_MESSAGES_PER_RUN', 100, 1000);
+$gmailMaxCandidatesPerRun = envPositiveInt(
+    'GMAIL_MAX_CANDIDATES_PER_RUN',
+    min($gmailMaxMessagesPerRun * 10, 10000),
+    10000
+);
+if ($gmailMaxCandidatesPerRun <= $gmailMaxMessagesPerRun) {
+    throw new RuntimeException('GMAIL_MAX_CANDIDATES_PER_RUN は GMAIL_MAX_MESSAGES_PER_RUN より大きくしてください');
+}
 $mailNotionPropertyMappings = envMailNotionPropertyMappings('MAIL_MATSUYA_NOTION_PROPERTY_MAPPINGS_JSON', 'MAIL_MATSUYA_NOTION_PROPERTY_MAPPINGS_PATH');
 if ($slackNotificationEnabled && $slackWebhookUrl === '') {
     throw new RuntimeException('SLACK_NOTIFICATION_ENABLED=true の場合は SLACK_WEBHOOK_URL を設定してください');
@@ -245,7 +269,8 @@ return [
     'gmail_user_id' => envValue('GMAIL_USER_ID', 'me'),
     'timezone' => $timezone,
     'lookback_days' => envPositiveInt('LOOKBACK_DAYS', 7, 100),
-    'gmail_max_messages_per_run' => envPositiveInt('GMAIL_MAX_MESSAGES_PER_RUN', 100, 1000),
+    'gmail_max_messages_per_run' => $gmailMaxMessagesPerRun,
+    'gmail_max_candidates_per_run' => $gmailMaxCandidatesPerRun,
     'gmail_receipt_turn_path' => __DIR__ . '/logs/gmail_receipt_turn.state',
     'initial_record_days' => envPositiveInt('INITIAL_RECORD_DAYS', 30, 100),
     'shop_name' => envValue('SHOP_NAME', '松屋'),
@@ -266,6 +291,7 @@ return [
     'korori_mail_order_from' => envString('MAIL_KORORI_ORDER_FROM', 'createone.vn@gmail.com'),
     'korori_mail_order_subject' => trim(envValue('MAIL_KORORI_ORDER_SUBJECT', 'おむすびランチ ご注文・お支払いのご案内')),
     'gmail_processed_label_name' => $gmailProcessedLabelName,
+    'gmail_rejected_label_name' => $gmailRejectedLabelName,
     'mail_parser' => [
         'mapped_fields' => array_map(
             static fn (array $mapping): array => [

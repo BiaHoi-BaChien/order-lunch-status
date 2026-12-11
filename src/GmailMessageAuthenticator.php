@@ -2,6 +2,10 @@
 
 declare(strict_types=1);
 
+final class GmailMessageRejectedException extends RuntimeException
+{
+}
+
 final class GmailMessageAuthenticator
 {
     /**
@@ -20,7 +24,7 @@ final class GmailMessageAuthenticator
 
         $headers = $message['payload']['headers'] ?? [];
         if (!is_array($headers)) {
-            throw new RuntimeException('メールヘッダーを確認できません');
+            throw new GmailMessageRejectedException('メールヘッダーを確認できません');
         }
 
         $fromAddress = null;
@@ -33,7 +37,11 @@ final class GmailMessageAuthenticator
             $name = strtolower(trim((string) ($header['name'] ?? '')));
             $value = trim((string) ($header['value'] ?? ''));
             if ($name === 'from' && $fromAddress === null) {
-                $fromAddress = $this->mailboxAddress($value);
+                try {
+                    $fromAddress = $this->mailboxAddress($value);
+                } catch (RuntimeException $e) {
+                    throw new GmailMessageRejectedException($e->getMessage(), 0, $e);
+                }
             } elseif ($name === 'authentication-results' && $value !== '') {
                 $authenticationResults[] = $value;
             }
@@ -47,7 +55,7 @@ final class GmailMessageAuthenticator
             }
         }
         if ($expectedAddress === null) {
-            throw new RuntimeException('メール送信元が許可されたアドレスと一致しません');
+            throw new GmailMessageRejectedException('メール送信元が許可されたアドレスと一致しません');
         }
 
         $expectedDomain = substr($expectedAddress, (int) strrpos($expectedAddress, '@') + 1);
@@ -57,7 +65,7 @@ final class GmailMessageAuthenticator
             }
         }
 
-        throw new RuntimeException('GmailによるDMARC、DKIMまたはSPF認証の成功を確認できません');
+        throw new GmailMessageRejectedException('GmailによるDMARC、DKIMまたはSPF認証の成功を確認できません');
     }
 
     private function mailboxAddress(string $value): string
