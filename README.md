@@ -4,6 +4,8 @@ Gmailから松屋、RAMEN KIMURA、おむすび屋KORORIのお弁当注文メー
 
 ## 実行
 
+PHP 8.2以上とOpenSSL・Sodium拡張、DNSのTXTレコード照会を使用します。ローカルでは初回と `composer.lock` 更新時に `composer install --no-dev` を実行してください。デプロイ時はGitHub Actionsがロックファイルに従って依存ライブラリを `src/vendor` に配置します。
+
 ```powershell
 Copy-Item .env.example .env
 php batch_lunch_order.php
@@ -79,7 +81,11 @@ MAIL_MATSUYA_NOTION_PROPERTY_MAPPINGS_JSON=[]
 MAIL_MATSUYA_NOTION_PROPERTY_MAPPINGS_PATH=
 ```
 
-各FROM設定の送信元アドレスは `|` 区切りで複数指定できます。複数指定した場合はOR条件で検索・照合します（全角の `｜` も使用できます）。3店舗の各FROM設定は、Gmail検索だけでなく `From` ヘッダーとGmailのDMARC/DKIM認証結果、または送信元アドレスと完全一致するSPF認証結果の検証にも使用します。`GMAIL_PROCESSED_LABEL_NAME` は処理済みメールへ付けるGmailラベル名です。空にすると処理済みラベルの付与と検索除外を無効化します。送信元またはGmail認証に失敗したメールには `GMAIL_REJECTED_LABEL_NAME` を付け、以後の通常検索から除外します。この拒否ラベルは無効化できず、処理済みラベルとは異なる名前が必要です。本文解析、Gmail API、Notion更新などの一時的または処理上のエラーには拒否ラベルを付けず、次回以降に再試行します。
+各FROM設定には、店舗の許可済み送信元アドレスを `|` または `｜` 区切りで指定します。注文メールの解析前に、Gmail APIの同じメッセージIDから取得した原文のDKIM署名を検証します。単一のFromが許可リストと一致し、そのドメインの署名が件名、本文全体、および存在する日付・MIME解釈用ヘッダーをカバーしていることが必要です。メールに書かれた認証結果やSPFの成功だけでは注文を処理しません。
+
+`GMAIL_PROCESSED_LABEL_NAME` は処理済みメールへ付けるGmailラベル名です。空にすると処理済みラベルの付与と検索除外を無効化します。送信元や署名の検証で拒否したメールには `GMAIL_REJECTED_LABEL_NAME` を付け、以後の通常検索から除外します。拒否ラベルは処理済みラベルと異なる名前が必要です。本文解析、Gmail APIやNotion更新の一時的なエラーは次回以降に再試行します。
+
+送信サービスを切り替えた際は、実際に使う各店舗の注文・支払い確認メールで署名と許可済みFromを確認してください。別ドメインでの署名、期限切れの署名、公開鍵の変更、本文の一部だけに対する署名では検証に失敗します。DNS照会などの一時障害は次回の実行で再試行します。
 
 松屋の送信元は既存の `MAIL_MATSUYA_ORDER_FROM` を引き継ぎ、未設定の場合は `matsuyavanphong@gmail.com` を使用します。旧送信元を設定している場合はメール設定画面で変更してください。`MAIL_MATSUYA_ORDER_SUBJECT` が未設定・空、または旧既定値 `フォームにご記入いただきありがとうございます` の場合は、新件名 `【松屋フーズ】お弁当ご注文受付完了のお知らせ` を使用します。件名の前後の空白は除去し、それ以外の独自設定は保持します。旧 `MAIL_MATSUYA_RECEIPT_FROM` / `MAIL_MATSUYA_RECEIPT_SUBJECT` は使用しません。
 

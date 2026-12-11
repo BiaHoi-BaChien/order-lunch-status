@@ -5,6 +5,7 @@ declare(strict_types=1);
 require_once __DIR__ . '/src/Logger.php';
 require_once __DIR__ . '/src/GmailClient.php';
 require_once __DIR__ . '/src/GmailMessageAuthenticator.php';
+require_once __DIR__ . '/src/OrderMailDkimVerifier.php';
 require_once __DIR__ . '/src/NotionClient.php';
 require_once __DIR__ . '/src/MailParser.php';
 require_once __DIR__ . '/src/LunchOrderService.php';

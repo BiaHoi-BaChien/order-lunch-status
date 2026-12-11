@@ -17,7 +17,7 @@ final class LunchOrderService
         private readonly array $config,
         ?GmailMessageAuthenticator $messageAuthenticator = null
     ) {
-        $this->messageAuthenticator = $messageAuthenticator ?? new GmailMessageAuthenticator();
+        $this->messageAuthenticator = $messageAuthenticator ?? new GmailMessageAuthenticator($gmail);
     }
 
     /**

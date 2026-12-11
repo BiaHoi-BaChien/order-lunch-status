@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-// APIクライアントだけを置き換え、実際のサービス・解析・送信元認証を通す。
+// APIクライアントと署名検証を置き換え、実際のサービス・解析・送信元照合を通す。
 require_once __DIR__ . '/../src/MailParser.php';
 require_once __DIR__ . '/../src/GmailMessageAuthenticator.php';
 require_once __DIR__ . '/../src/LunchOrderService.php';
@@ -36,7 +36,8 @@ final class GmailClient
         return array_slice($matches, 0, $limit);
     }
 
-    public function getMessage(string $id): array { return $this->messages[$id]; }
+    public function getMessage(string $id): array { return ['id' => $id] + $this->messages[$id]; }
+    public function getRawMessage(string $id): string { return $this->messages[$id]['raw']; }
     public function messageUrl(string $id): string { return 'https://mail.google.com/mail/u/0/#all/' . $id; }
     public function addLabel(string $id, string $label): void
     {
@@ -178,7 +179,7 @@ foreach ([['RAMEN KIMURA', '注文済', 'different'], ['松屋', '受付済', $k
 
 // 送信元不一致と認証失敗は拒否ラベルを付け、本文・日付エラーは再試行できるようラベルを付けない。
 $unauthenticated = $kimuraMail;
-$unauthenticated['payload']['headers'][1]['value'] = 'mx.google.com; dmarc=fail header.from=example.com';
+$unauthenticated['raw'] = 'unsigned fixture';
 foreach ([
     [testMessage('ご注文を承りました', $kimuraBody, 'attacker@example.com'), true],
     [$unauthenticated, true],
@@ -252,7 +253,7 @@ foreach ([['松屋', '注文済', 'different'], ['松屋', '受付済', 'differe
 
 // 松屋も認証拒否だけを隔離し、本文検証・対象日付エラーは再試行可能なままにする。
 $matsuyaUnauthenticated = $matsuyaOrder;
-$matsuyaUnauthenticated['payload']['headers'][1]['value'] = 'mx.google.com; dmarc=fail header.from=example.com';
+$matsuyaUnauthenticated['raw'] = 'unsigned fixture';
 foreach ([
     [testMessage($matsuyaSubject, $matsuyaBody, 'attacker@example.com'), true],
     [$matsuyaUnauthenticated, true],
@@ -404,7 +405,7 @@ foreach ([['松屋', '受付済', $kororiUrl], ['おむすび屋KORORI', '注文
 }
 
 $kororiUnauthenticated = $kororiMail;
-$kororiUnauthenticated['payload']['headers'][1]['value'] = 'mx.google.com; dmarc=fail header.from=example.com';
+$kororiUnauthenticated['raw'] = 'unsigned fixture';
 $kororiWrongSender = $kororiMail;
 $kororiWrongSender['payload']['headers'][0]['value'] = 'attacker@example.com';
 $kororiMissingDate = $kororiMail;
@@ -499,7 +500,7 @@ foreach ($invalidPages as $page) {
 }
 
 $unauthenticatedReceipt = $kororiReceipt;
-$unauthenticatedReceipt['payload']['headers'][1]['value'] = 'mx.google.com; dmarc=fail header.from=example.com';
+$unauthenticatedReceipt['raw'] = 'unsigned fixture';
 $wrongSenderReceipt = $kororiReceipt;
 $wrongSenderReceipt['payload']['headers'][0]['value'] = 'attacker@example.com';
 $missingDateReceipt = $kororiReceipt;
@@ -563,12 +564,12 @@ function testMessage(string $subject, string $body, string $sender): array
 {
     return [
         'subject' => $subject,
+        'raw' => 'signed fixture for ' . $sender,
         'internalDate' => (string) (strtotime('2026-09-17 09:00:00') * 1000),
         'payload' => [
             'mimeType' => 'text/plain',
             'headers' => [
                 ['name' => 'From', 'value' => $sender],
-                ['name' => 'Authentication-Results', 'value' => 'mx.google.com; spf=pass smtp.mailfrom=' . $sender],
             ],
             'body' => ['data' => rtrim(strtr(base64_encode($body), '+/', '-_'), '=')],
         ],
@@ -609,7 +610,11 @@ function fixture(array $messages, array $pages = [], int $budget = 100, string $
         'korori_mail_order_from' => 'korori@example.com',
         'ramen_kimura_mail_order_subject' => 'ご注文を承りました  ',
         'shop_name' => '松屋',
-    ]);
+    ], new GmailMessageAuthenticator($gmail, static function (string $raw, string $sender): void {
+        if ($raw !== 'signed fixture for ' . $sender) {
+            throw new GmailMessageRejectedException('Invalid fixture signature');
+        }
+    }));
     return [$service, $gmail, $notion];
 }
 

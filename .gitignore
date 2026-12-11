@@ -5,3 +5,4 @@ credentials/*.json
 logs/*.log
 logs/*.state
 .codex-remote-attachments/
+/src/vendor/

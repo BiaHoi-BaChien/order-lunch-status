@@ -59,7 +59,26 @@ final class GmailClient
      */
     public function getMessage(string $messageId): array
     {
-        return $this->request('GET', '/messages/' . rawurlencode($messageId) . '?format=full');
+        return $this->getMessageFormat($messageId, 'full');
+    }
+
+    public function getRawMessage(string $messageId): string
+    {
+        $message = $this->getMessageFormat($messageId, 'raw');
+        if (!is_string($message['raw'] ?? null) || $message['raw'] === '') {
+            throw new RuntimeException('Gmail API応答からメール原文を取得できません');
+        }
+        return $this->decodeBase64Url($message['raw']);
+    }
+
+    /** @return array<string, mixed> */
+    private function getMessageFormat(string $messageId, string $format): array
+    {
+        $message = $this->request('GET', '/messages/' . rawurlencode($messageId) . '?format=' . $format);
+        if (($message['id'] ?? null) !== $messageId || $messageId === '') {
+            throw new RuntimeException('Gmail API応答のメッセージIDが一致しません');
+        }
+        return $message;
     }
 
     /**
@@ -391,7 +410,7 @@ final class GmailClient
         $normalized .= str_repeat('=', (4 - strlen($normalized) % 4) % 4);
         $decoded = base64_decode($normalized, true);
         if ($decoded === false) {
-            throw new RuntimeException('Gmail画像のデコードに失敗しました');
+            throw new RuntimeException('Gmailデータのデコードに失敗しました');
         }
 
         return $decoded;
