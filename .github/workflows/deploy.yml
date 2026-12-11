@@ -13,6 +13,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
 
+      - name: Install and check mail signature verifier
+        run: |
+          composer install --no-dev --no-plugins --no-scripts --prefer-dist --no-interaction --optimize-autoloader
+          composer check-platform-reqs --no-dev
+          php tests/OrderMailDkimVerifierTest.php
+
       - name: Deploy to Hostinger
         uses: appleboy/scp-action@ff85246acaad7bdce478db94a363cd2bf7c90345
         with:
@@ -21,4 +27,4 @@ jobs:
           username: ${{ secrets.SCP_USER }}
           key: ${{ secrets.SCP_PRIVATE_KEY }}
           target: /home/u685478147/public_html/public_html/notion_order_lunch
-          source: ".htaccess,.env.example,batch_lunch_order.php,config.php,gmail_auth.php,mail_settings.php,README.md,LICENSE,credentials/.gitkeep,credentials/.htaccess,logs/.htaccess,src/*.php,src/.htaccess,tests/*.php,tests/.htaccess"
+          source: ".htaccess,.env.example,batch_lunch_order.php,config.php,gmail_auth.php,mail_settings.php,README.md,LICENSE,credentials/.gitkeep,credentials/.htaccess,logs/.htaccess,src/*.php,src/.htaccess,src/vendor,tests/*.php,tests/.htaccess"
