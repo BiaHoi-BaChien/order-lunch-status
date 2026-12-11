@@ -1,6 +1,7 @@
 .env
 credentials/*.json
 !credentials/.gitkeep
+/credentials/mail-settings-login-limiter/
 logs/*.log
 logs/*.state
 .codex-remote-attachments/

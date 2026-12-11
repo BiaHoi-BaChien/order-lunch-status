@@ -123,6 +123,66 @@ php -r "fwrite(STDERR, 'Password: '); echo password_hash(trim(fgets(STDIN)), PAS
 php -r 'fwrite(STDERR, "Password: "); $p = trim(fgets(STDIN)); echo password_hash($p, PASSWORD_DEFAULT), PHP_EOL;'
 ```
 
+### ログイン試行状態の保存先
+
+ログイン回数制限は、既定で `credentials/mail-settings-login-limiter/state.json` に保存します。別のアプリケーション専用領域を使う場合は、`.env` の `MAIL_SETTINGS_LOGIN_LIMITER_PATH` にプロジェクト基準の相対パスまたは絶対パスを設定してください。システム共用の一時ディレクトリは指定しないでください。
+
+保存先の親ディレクトリは信頼できる実ディレクトリである必要があります。POSIXではグループ・その他ユーザーから書き込めないこと、専用の `mail-settings-login-limiter` ディレクトリは実際のPHPワーカーが利用できる `0700`、状態ファイルは `0600` であることが必須です。親はデプロイユーザーまたは管理者の所有でも構いません。PHPのPOSIX拡張が有効なら実効UIDも照合し、無効な環境でも専用ディレクトリと状態ファイルの所有者、モード、書き込み可否を照合します。不一致時のログインは `503` で閉じます。
+
+HostingerなどのPOSIX環境では、公開の診断PHPを置かず、コントロールパネルのPHPワーカー設定またはホスティング事業者から実際のワーカーのユーザー/グループを確認します。管理できる環境では、プロジェクトルートで新しい専用ディレクトリだけを準備します。`credentials` 全体の所有者や権限は変更せず、`0777` にもしないでください。次の例は保存先がまだ存在しない場合だけ作成し、既存のディレクトリ、ファイル、リンクには `chown` や `chmod` を実行しません。
+
+```bash
+PHP_WORKER_USER=www-data
+PHP_WORKER_GROUP=www-data
+LIMITER_STATE_DIRECTORY=credentials/mail-settings-login-limiter
+if [ -e "$LIMITER_STATE_DIRECTORY" ] || [ -L "$LIMITER_STATE_DIRECTORY" ]; then
+  echo "保存先が既に存在します。変更せず、種類・所有者・権限を確認してください。" >&2
+  exit 1
+fi
+install -d -m 0700 -o "$PHP_WORKER_USER" -g "$PHP_WORKER_GROUP" -- "$LIMITER_STATE_DIRECTORY"
+```
+
+既存の保存先を引き継ぐ場合は、リンクではない実ディレクトリであること、所有者がPHPワーカーであること、モードが `0700` であることを管理者が先に確認し、下記の事前確認を実行してください。不一致なら既存パスを権限変更せず、新しい名前の専用ディレクトリを作成して `MAIL_SETTINGS_LOGIN_LIMITER_PATH` を切り替えます。共有ホスティングで新規ディレクトリの所有者を指定できない場合は、同じPHPワーカーで実行されるコントロールパネルの一回限りのタスクで作るか、事業者が提供するPHPワーカー専用領域を指定してください。どちらも利用できなければ、事業者へ専用領域の作成を依頼し、準備が完了するまで公開しません。
+
+WindowsではUnixの数値モードをACLの代用にしません。PHPは有効なNTFS ACLを証明できないため、管理者が信頼済みの親ディレクトリを確認し、他のユーザーが専用ディレクトリを作成、削除、置換できないACLにしておく必要があります。その親の下に新しい専用ディレクトリを作り、継承を外してPHPワーカー、SYSTEM、Administratorsだけに権限を付けます。次はIISアプリケーションプールを使う例です。Apacheや共有ホスティングでは、`$PhpWorker` を実際のサービスアカウントへ置き換えてください。既存パスには実行せず、ACLを確認してから新しい名前へ切り替えてください。
+
+```powershell
+$TrustedParent = Join-Path $PWD 'credentials'
+$StateDir = Join-Path $TrustedParent 'mail-settings-login-limiter'
+$PhpWorker = 'IIS APPPOOL\OrderLunchStatus'
+if ((Get-Item -LiteralPath $TrustedParent -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+    throw '信頼済みの親に再解析ポイントは使用できません'
+}
+if (Get-Item -LiteralPath $StateDir -Force -ErrorAction SilentlyContinue) {
+    throw '保存先が既に存在します。変更せず、種類とACLを確認してください'
+}
+New-Item -ItemType Directory -Path $StateDir | Out-Null
+icacls $StateDir /grant:r "${PhpWorker}:(OI)(CI)M" '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
+icacls $StateDir /inheritance:r
+icacls $StateDir /remove:g '*S-1-1-0' '*S-1-5-11' '*S-1-5-32-545'
+icacls $TrustedParent
+icacls $StateDir
+if (((Get-Item $StateDir).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw '再解析ポイントは使用できません' }
+```
+
+親の `icacls` に `Everyone`、`Authenticated Users`、`Users`などが子の作成・削除・置換に使える権限を持つ場合、または専用ディレクトリにそれらの書き込み権限が残る場合は公開を止めます。共有ホスティングでACLを変更・確認できない場合は、事業者にアプリケーション専用領域を依頼してください。Windows側のコードは専用ディレクトリ、状態ファイル、直近の親がシンボリックリンクやジャンクションで別の場所へ解決される場合を拒否しますが、有効なACLそのものは判定できません。
+
+公開前に、必ず実際のPHPワーカーと同じアカウントのCLI・一回限りのスケジュールタスク・ホスティング事業者指定の実行手段で次の事前確認を行います。デプロイ用シェルのユーザーがPHPワーカーと異なる場合、そのシェルから実行した結果では代用できません。`LIMITER_STATE_PATH` は実際の設定値の絶対パスに置き換えます。
+
+```bash
+LIMITER_STATE_PATH="$PWD/credentials/mail-settings-login-limiter/state.json" \
+php -r 'require "src/MailSettingsLoginLimiter.php"; (new MailSettingsLoginLimiter(getenv("LIMITER_STATE_PATH")))->preflight(); echo "preflight OK\n";'
+```
+
+```powershell
+$env:LIMITER_STATE_PATH = Join-Path $PWD 'credentials\mail-settings-login-limiter\state.json'
+php -r 'require "src/MailSettingsLoginLimiter.php"; (new MailSettingsLoginLimiter(getenv("LIMITER_STATE_PATH")))->preflight(); echo "preflight OK\n";'
+```
+
+事前確認は、既存の `state.json` があれば排他ロック下で種類、所有者、モード、同一ファイルへの再オープンを確認します。内容は読み書きせず、稼働中の回数制限を変更しません。さらに同じ専用ディレクトリ内に推測困難な一時ファイルを排他的に作成し、再オープンして削除することで初回書き込みも確認します。例外、終了コード非ゼロ、`preflight OK` の欠落があれば公開を止めます。未検証の既存パスをその場で権限変更せず、上記の手順で安全性を確認した新しい保存先へ切り替えてください。
+
+同梱の `credentials/.htaccess` は専用ディレクトリにも適用されるため削除しないでください。Apache以外では、Webサーバー側でも `credentials` 全体へのHTTPアクセスを拒否してください。状態ディレクトリはGit管理対象外です。
+
 
 ## ログ
 

@@ -4,6 +4,12 @@ declare(strict_types=1);
 
 final class MailSettingsLoginLimiter
 {
+    private const FILE_TYPE_MASK = 0170000;
+    private const DIRECTORY_TYPE = 0040000;
+    private const REGULAR_FILE_TYPE = 0100000;
+    private const PRIVATE_DIRECTORY_MODE = 0700;
+    private const PRIVATE_FILE_MODE = 0600;
+
     public function __construct(
         private readonly string $statePath,
         private readonly int $maxClientFailures = 5,
@@ -59,6 +65,29 @@ final class MailSettingsLoginLimiter
         });
     }
 
+    /**
+     * Verify first-write and reopen access without reading or changing live counters.
+     */
+    public function preflight(): void
+    {
+        $expectedOwner = $this->prepareStateDirectory();
+        $this->validateExistingStateFile($expectedOwner);
+
+        $probePath = dirname($this->statePath) . DIRECTORY_SEPARATOR
+            . '.preflight-' . bin2hex(random_bytes(16)) . '.json';
+        $probe = new self($probePath);
+
+        try {
+            $created = $probe->attempt('__preflight__', static fn (): bool => false, 1000);
+            $reopened = (new self($probePath))->attempt('__preflight__', static fn (): bool => true, 1001);
+            if ($created['authenticated'] || $created['limited'] || !$reopened['authenticated']) {
+                throw new RuntimeException('ログイン試行状態の事前確認に失敗しました');
+            }
+        } finally {
+            $probe->removeStateFile();
+        }
+    }
+
     private function clientId(string $clientKey): string
     {
         return hash('sha256', $clientKey === '' ? 'unknown' : $clientKey);
@@ -76,20 +105,14 @@ final class MailSettingsLoginLimiter
 
     private function withState(?int $now, callable $callback): mixed
     {
-        $directory = dirname($this->statePath);
-        if (!is_dir($directory) && !mkdir($directory, 0700, true) && !is_dir($directory)) {
-            throw new RuntimeException('ログイン試行状態の保存先を作成できません');
-        }
-
-        $handle = fopen($this->statePath, 'c+b');
-        if ($handle === false) {
-            throw new RuntimeException('ログイン試行状態を開けません');
-        }
+        $expectedOwner = $this->prepareStateDirectory();
+        $handle = $this->openStateFile($expectedOwner);
 
         try {
             if (!flock($handle, LOCK_EX)) {
                 throw new RuntimeException('ログイン試行状態をロックできません');
             }
+            $this->assertStateFile($handle, $expectedOwner);
 
             rewind($handle);
             $raw = stream_get_contents($handle);
@@ -113,6 +136,247 @@ final class MailSettingsLoginLimiter
         } finally {
             flock($handle, LOCK_UN);
             fclose($handle);
+        }
+    }
+
+    private function prepareStateDirectory(): ?int
+    {
+        $directory = dirname($this->statePath);
+        $parent = dirname($directory);
+        clearstatcache(true, $parent);
+        $parentStat = @lstat($parent);
+        if ($parentStat === false
+            || (($parentStat['mode'] ?? 0) & self::FILE_TYPE_MASK) !== self::DIRECTORY_TYPE) {
+            throw new RuntimeException('ログイン試行状態の親ディレクトリが安全ではありません');
+        }
+
+        if ($this->isWindows()) {
+            $this->assertWindowsDirectChild($parent, dirname($parent));
+        } elseif ((($parentStat['mode'] ?? 0) & 0022) !== 0) {
+            throw new RuntimeException('ログイン試行状態の親ディレクトリが安全ではありません');
+        }
+
+        clearstatcache(true, $directory);
+        $directoryStat = @lstat($directory);
+        if ($directoryStat === false) {
+            if ($this->isWindows()) {
+                throw new RuntimeException('Windows のログイン試行状態保存先を事前に作成してください');
+            }
+            $oldUmask = umask(0077);
+            try {
+                @mkdir($directory, self::PRIVATE_DIRECTORY_MODE);
+            } finally {
+                umask($oldUmask);
+            }
+            clearstatcache(true, $directory);
+            $directoryStat = @lstat($directory);
+        }
+
+        if ($directoryStat === false
+            || (($directoryStat['mode'] ?? 0) & self::FILE_TYPE_MASK) !== self::DIRECTORY_TYPE) {
+            throw new RuntimeException('ログイン試行状態の保存先が安全ではありません');
+        }
+
+        if ($this->isWindows()) {
+            $this->assertWindowsDirectChild($directory, $parent);
+            if (!is_writable($directory)) {
+                throw new RuntimeException('ログイン試行状態の保存先に書き込めません');
+            }
+
+            // PHP cannot attest effective NTFS ACLs. Provision this private leaf below a trusted parent
+            // whose ACL prevents other users from deleting or replacing it before rollout.
+            return null;
+        }
+
+        $expectedOwner = (int) ($directoryStat['uid'] ?? -1);
+        if (($directoryStat['mode'] & 0777) !== self::PRIVATE_DIRECTORY_MODE
+            || $expectedOwner < 0
+            || !is_writable($directory)) {
+            throw new RuntimeException('ログイン試行状態の保存先が安全ではありません');
+        }
+
+        // The POSIX extension is optional. Without it, an exclusive probe identifies the real file creator.
+        if (function_exists('posix_geteuid')) {
+            $effectiveUserId = posix_geteuid();
+            if ($expectedOwner !== $effectiveUserId) {
+                throw new RuntimeException('ログイン試行状態の保存先所有者が PHP 実行ユーザーと一致しません');
+            }
+        } elseif ($expectedOwner !== $this->probePosixWriterOwner($directory)) {
+            throw new RuntimeException('ログイン試行状態の保存先所有者が PHP 実行ユーザーと一致しません');
+        }
+
+        return $expectedOwner;
+    }
+
+    private function probePosixWriterOwner(string $directory): int
+    {
+        $probePath = $directory . DIRECTORY_SEPARATOR . '.owner-' . bin2hex(random_bytes(16));
+        $oldUmask = umask(0177);
+        try {
+            $handle = @fopen($probePath, 'x+b');
+        } finally {
+            umask($oldUmask);
+        }
+        if ($handle === false) {
+            throw new RuntimeException('ログイン試行状態の保存先所有者を確認できません');
+        }
+
+        try {
+            $stat = fstat($handle);
+            if ($stat === false
+                || (($stat['mode'] ?? 0) & self::FILE_TYPE_MASK) !== self::REGULAR_FILE_TYPE
+                || (($stat['mode'] ?? 0) & 0777) !== self::PRIVATE_FILE_MODE) {
+                throw new RuntimeException('ログイン試行状態の保存先所有者を確認できません');
+            }
+
+            return (int) ($stat['uid'] ?? -1);
+        } finally {
+            fclose($handle);
+            if (!@unlink($probePath)) {
+                throw new RuntimeException('ログイン試行状態の所有者確認ファイルを削除できません');
+            }
+        }
+    }
+
+    /** @return resource */
+    private function openStateFile(?int $expectedOwner)
+    {
+        clearstatcache(true, $this->statePath);
+        $pathStat = @lstat($this->statePath);
+        if ($pathStat === false) {
+            $oldUmask = umask(0177);
+            try {
+                $handle = @fopen($this->statePath, 'x+b');
+            } finally {
+                umask($oldUmask);
+            }
+            if ($handle !== false) {
+                try {
+                    $this->assertPrivateRegularFile(fstat($handle), $expectedOwner);
+                } catch (Throwable $exception) {
+                    fclose($handle);
+                    throw $exception;
+                }
+
+                return $handle;
+            }
+
+            // Another request may have created the state file first.
+            clearstatcache(true, $this->statePath);
+            $pathStat = @lstat($this->statePath);
+        }
+
+        $this->assertStatePath($pathStat, $expectedOwner);
+        $handle = @fopen($this->statePath, 'r+b');
+        if ($handle === false) {
+            throw new RuntimeException('ログイン試行状態を開けません');
+        }
+
+        return $handle;
+    }
+
+    /** @param resource $handle */
+    private function assertStateFile($handle, ?int $expectedOwner): void
+    {
+        $handleStat = fstat($handle);
+        clearstatcache(true, $this->statePath);
+        $pathStat = @lstat($this->statePath);
+        $this->assertPrivateRegularFile($handleStat, $expectedOwner);
+        $this->assertStatePath($pathStat, $expectedOwner);
+
+        if (!$this->isWindows() && ((int) $handleStat['dev'] !== (int) $pathStat['dev']
+            || (int) $handleStat['ino'] !== (int) $pathStat['ino'])) {
+            throw new RuntimeException('ログイン試行状態の保存先が置き換えられました');
+        }
+    }
+
+    private function validateExistingStateFile(?int $expectedOwner): void
+    {
+        clearstatcache(true, $this->statePath);
+        $pathStat = @lstat($this->statePath);
+        if ($pathStat === false) {
+            return;
+        }
+
+        $this->assertStatePath($pathStat, $expectedOwner);
+        $handle = @fopen($this->statePath, 'r+b');
+        if ($handle === false) {
+            throw new RuntimeException('ログイン試行状態を開けません');
+        }
+
+        try {
+            if (!flock($handle, LOCK_EX)) {
+                throw new RuntimeException('ログイン試行状態をロックできません');
+            }
+            $this->assertStateFile($handle, $expectedOwner);
+        } finally {
+            flock($handle, LOCK_UN);
+            fclose($handle);
+        }
+    }
+
+    private function assertStatePath(array|false $stat, ?int $expectedOwner): void
+    {
+        $this->assertPrivateRegularFile($stat, $expectedOwner);
+        if ($this->isWindows()) {
+            $this->assertWindowsDirectChild($this->statePath, dirname($this->statePath));
+        }
+    }
+
+    private function assertPrivateRegularFile(array|false $stat, ?int $expectedOwner): void
+    {
+        if ($stat === false
+            || (($stat['mode'] ?? 0) & self::FILE_TYPE_MASK) !== self::REGULAR_FILE_TYPE) {
+            throw new RuntimeException('ログイン試行状態ファイルが安全ではありません');
+        }
+
+        if (!$this->isWindows() && ((int) ($stat['uid'] ?? -1) !== $expectedOwner
+            || (($stat['mode'] ?? 0) & 0777) !== self::PRIVATE_FILE_MODE)) {
+            throw new RuntimeException('ログイン試行状態ファイルが安全ではありません');
+        }
+    }
+
+    private function assertWindowsDirectChild(string $path, string $parent): void
+    {
+        clearstatcache(true, $path);
+        if (is_link($path)) {
+            throw new RuntimeException('Windows のログイン試行状態保存先に再解析パスは使用できません');
+        }
+
+        $realParent = realpath($parent);
+        $realPath = realpath($path);
+        if ($realParent === false || $realPath === false) {
+            throw new RuntimeException('Windows のログイン試行状態保存先を確認できません');
+        }
+
+        $expectedPath = rtrim($realParent, '\\/') . DIRECTORY_SEPARATOR . basename($path);
+        if ($this->windowsPathKey($realPath) !== $this->windowsPathKey($expectedPath)) {
+            throw new RuntimeException('Windows のログイン試行状態保存先に再解析パスは使用できません');
+        }
+    }
+
+    private function windowsPathKey(string $path): string
+    {
+        return strtolower(str_replace('\\', '/', rtrim($path, '\\/')));
+    }
+
+    private function isWindows(): bool
+    {
+        return PHP_OS_FAMILY === 'Windows';
+    }
+
+    private function removeStateFile(): void
+    {
+        clearstatcache(true, $this->statePath);
+        $pathStat = @lstat($this->statePath);
+        if ($pathStat === false) {
+            return;
+        }
+
+        $expectedOwner = $this->prepareStateDirectory();
+        $this->assertStatePath($pathStat, $expectedOwner);
+        if (!@unlink($this->statePath)) {
+            throw new RuntimeException('ログイン試行状態の事前確認ファイルを削除できません');
         }
     }
 

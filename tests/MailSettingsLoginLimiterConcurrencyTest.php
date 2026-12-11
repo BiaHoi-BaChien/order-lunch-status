@@ -8,7 +8,7 @@ if (($argv[1] ?? '') === '--worker') {
     [$script, $mode, $directory, $client, $globalLimit, $worker] = $argv;
     file_put_contents($directory . '/ready-' . $worker, 'ready');
     waitFor(static fn (): bool => is_file($directory . '/start'));
-    $limiter = new MailSettingsLoginLimiter($directory . '/state.json', 5, 900, 900, (int) $globalLimit, 60);
+    $limiter = new MailSettingsLoginLimiter($directory . '/limiter/state.json', 5, 900, 900, (int) $globalLimit, 60);
     $result = $limiter->attempt($client, static function () use ($directory, $worker): bool {
         file_put_contents($directory . '/checked-' . $worker, 'checked');
         usleep(100000);
@@ -28,6 +28,9 @@ function runConcurrent(bool $distinctClients, int $globalLimit, int $expectedChe
     $directory = sys_get_temp_dir() . '/mail-settings-concurrency-' . bin2hex(random_bytes(8));
     if (!mkdir($directory, 0700)) {
         throw new RuntimeException('Cannot create test directory');
+    }
+    if (PHP_OS_FAMILY === 'Windows' && !mkdir($directory . '/limiter')) {
+        throw new RuntimeException('Cannot provision Windows limiter directory');
     }
     $processes = [];
     try {
@@ -67,7 +70,7 @@ function runConcurrent(bool $distinctClients, int $globalLimit, int $expectedChe
             $admitted += $result['limited'] ? 0 : 1;
         }
         $checks = count(glob($directory . '/checked-*') ?: []);
-        $state = json_decode((string) file_get_contents($directory . '/state.json'), true, 512, JSON_THROW_ON_ERROR);
+        $state = json_decode((string) file_get_contents($directory . '/limiter/state.json'), true, 512, JSON_THROW_ON_ERROR);
         $clientFailures = array_sum(array_map(static fn (array $client): int => count($client['failures']), $state['clients']));
         if ($checks !== $expectedChecks || $admitted !== $checks
             || count($state['global']['failures']) !== $checks || $clientFailures !== $checks) {
@@ -82,6 +85,8 @@ function runConcurrent(bool $distinctClients, int $globalLimit, int $expectedChe
             fclose($pipes[2]);
             proc_close($process);
         }
+        @unlink($directory . '/limiter/state.json');
+        @rmdir($directory . '/limiter');
         foreach (glob($directory . '/*') ?: [] as $path) {
             unlink($path);
         }
