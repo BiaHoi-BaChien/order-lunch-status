@@ -41,7 +41,7 @@ try {
     assertSame(true, $success['regenerated']);
     $state = json_decode((string) file_get_contents($statePath), true, 512, JSON_THROW_ON_ERROR);
     assertSame(false, isset($state['clients'][$clientId]));
-    assertSame(1, count($state['global']['failures']));
+    assertSame(false, isset($state['global']));
 
     // A state-file open failure must return 503 without granting a session.
     unlink($statePath);
