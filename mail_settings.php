@@ -37,6 +37,7 @@ $defaults = [
 $message = null;
 $error = null;
 $envFileValues = EnvFileEditor::readValues($envPath);
+$limiterStatePath = mailSettingsLoginLimiterPath(__DIR__, $envFileValues);
 $matsuyaSubject = trim($envFileValues['MAIL_MATSUYA_ORDER_SUBJECT'] ?? '');
 $envFileValues['MAIL_MATSUYA_ORDER_SUBJECT'] = in_array($matsuyaSubject, ['', 'フォームにご記入いただきありがとうございます'], true)
     ? $defaults['MAIL_MATSUYA_ORDER_SUBJECT']
@@ -62,9 +63,7 @@ if ($passwordConfigured && !($_SESSION['mail_settings_authenticated'] ?? false))
     if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'login') {
         verifyCsrf((string) ($_POST['csrf'] ?? ''), (string) $_SESSION['mail_settings_csrf']);
         try {
-            $limiter = new MailSettingsLoginLimiter(
-                sys_get_temp_dir() . '/order-lunch-status-mail-settings-login-rate-limit.json'
-            );
+            $limiter = new MailSettingsLoginLimiter($limiterStatePath);
             $clientKey = (string) ($_SERVER['REMOTE_ADDR'] ?? 'unknown');
             $attempt = $limiter->attempt(
                 $clientKey,
@@ -154,6 +153,23 @@ renderSettings($settingGroups, $values, (string) $_SESSION['mail_settings_csrf']
 function requestPath(): string
 {
     return 'mail_settings.php';
+}
+
+/** @param array<string, string> $environment */
+function mailSettingsLoginLimiterPath(string $projectDirectory, array $environment): string
+{
+    $configured = trim($environment['MAIL_SETTINGS_LOGIN_LIMITER_PATH'] ?? '');
+    if ($configured === '') {
+        return $projectDirectory . '/credentials/mail-settings-login-limiter/state.json';
+    }
+    if (str_contains($configured, "\0")) {
+        throw new RuntimeException('MAIL_SETTINGS_LOGIN_LIMITER_PATH が不正です');
+    }
+    if (preg_match('/^(?:[A-Za-z]:[\\\\\/]|[\\\\\/]{2}|\/)/', $configured) === 1) {
+        return $configured;
+    }
+
+    return $projectDirectory . DIRECTORY_SEPARATOR . $configured;
 }
 
 function verifyCsrf(string $posted, string $expected): void

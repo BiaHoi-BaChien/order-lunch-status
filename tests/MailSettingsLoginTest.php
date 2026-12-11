@@ -6,12 +6,17 @@ declare(strict_types=1);
 $directory = sys_get_temp_dir() . '/mail-settings-login-' . bin2hex(random_bytes(8));
 mkdir($directory, 0700);
 mkdir($directory . '/src', 0700);
+mkdir($directory . '/credentials', 0700);
 $files = ['mail_settings.php', 'src/EnvFileEditor.php', 'src/MailSettingsAuth.php', 'src/MailSettingsLoginLimiter.php'];
 foreach ($files as $file) {
     copy(__DIR__ . '/../' . $file, $directory . '/' . $file);
 }
 file_put_contents($directory . '/.env', 'MAIL_SETTINGS_PASSWORD_HASH=' . password_hash('test-password', PASSWORD_BCRYPT, ['cost' => 4]) . "\n");
-$statePath = $directory . '/order-lunch-status-mail-settings-login-rate-limit.json';
+$stateDirectory = $directory . '/credentials/mail-settings-login-limiter';
+$statePath = $stateDirectory . '/state.json';
+if (PHP_OS_FAMILY === 'Windows') {
+    mkdir($stateDirectory);
+}
 
 try {
     $wrong = login($directory, 'wrong-password');
@@ -53,6 +58,13 @@ try {
         unlink($file);
     }
     rmdir($directory . '/src');
+    if (is_file($statePath) || is_link($statePath)) {
+        unlink($statePath);
+    } elseif (is_dir($statePath)) {
+        rmdir($statePath);
+    }
+    @rmdir($stateDirectory);
+    rmdir($directory . '/credentials');
     foreach (array_merge(glob($directory . '/*') ?: [], [$directory . '/.env']) as $file) {
         if (is_file($file)) {
             unlink($file);
@@ -80,7 +92,7 @@ function login(string $directory, string $password, bool $expectStorageWarning =
         [['pipe', 'r'], ['pipe', 'w'], ['pipe', 'w']],
         $pipes,
         null,
-        ['PATH' => (string) getenv('PATH'), 'SystemRoot' => (string) getenv('SystemRoot')]
+        processEnvironment()
     );
     if (!is_resource($process)) {
         throw new RuntimeException('Cannot start login test');
@@ -96,6 +108,20 @@ function login(string $directory, string $password, bool $expectStorageWarning =
         assertSame('', $errors);
     }
     return json_decode($output, true, 512, JSON_THROW_ON_ERROR);
+}
+
+/** @return array<string, string> */
+function processEnvironment(): array
+{
+    $environment = [];
+    foreach (['PATH', 'SystemRoot', 'TEMP', 'TMP'] as $key) {
+        $value = getenv($key);
+        if ($value !== false) {
+            $environment[$key] = $value;
+        }
+    }
+
+    return $environment;
 }
 
 function assertSame(mixed $expected, mixed $actual): void
