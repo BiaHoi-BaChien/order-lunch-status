@@ -29,6 +29,10 @@ assertThrows(static fn () => $authenticator->assertAuthentic(message(
     'attacker@example.com',
     'mx.google.com; spf=pass smtp.mailfrom=attacker@example.com'
 ), 'receipt-a@example.com|receipt-b@example.com'));
+assertRejected(static fn () => $authenticator->assertAuthentic(message(
+    'attacker@example.com',
+    'mx.google.com; spf=pass smtp.mailfrom=attacker@example.com'
+), 'receipt-a@example.com|receipt-b@example.com'));
 
 assertThrows(static fn () => $authenticator->assertAuthentic(message(
     'anh.nguyenquynh@matsuyafoods.com.vn',
@@ -113,4 +117,15 @@ function assertThrows(Closure $callback): void
     }
 
     throw new RuntimeException('Assertion failed: expected RuntimeException');
+}
+
+function assertRejected(Closure $callback): void
+{
+    try {
+        $callback();
+    } catch (GmailMessageRejectedException) {
+        return;
+    }
+
+    throw new RuntimeException('Assertion failed: expected GmailMessageRejectedException');
 }

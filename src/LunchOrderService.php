@@ -35,6 +35,8 @@ final class LunchOrderService
             'receipt_success' => 0,
             'receipt_skipped' => 0,
             'receipt_labeled' => 0,
+            'rejected_labeled' => 0,
+            'rejected_label_failures' => 0,
             'errors' => 0,
             'error_details' => [],
         ];
@@ -44,102 +46,80 @@ final class LunchOrderService
         [$orderSearchLimit, $kimuraSearchLimit, $kororiSearchLimit] = $this->mailSearchLimits(
             (int) ($this->config['gmail_max_messages_per_run'] ?? 100)
         );
+        [$orderCandidateLimit, $kimuraCandidateLimit, $kororiCandidateLimit] = $this->candidateSearchLimits(
+            [$orderSearchLimit, $kimuraSearchLimit, $kororiSearchLimit]
+        );
         $orderMessages = $orderSearchLimit > 0
             ? $this->gmail->searchMessages($this->gmailSearchQuery(
                 (string) ($this->config['matsuya_mail_order_subject'] ?? '【松屋フーズ】お弁当ご注文受付完了のお知らせ'),
                 (string) ($this->config['matsuya_mail_order_from'] ?? 'matsuyavanphong@gmail.com')
-            ), $orderSearchLimit)
+            ), $orderCandidateLimit)
             : [];
-        $summary['order_confirmation_found'] = count($orderMessages);
-        $this->logger->info('注文確認メール検索件数: ' . count($orderMessages));
-
-        foreach ($orderMessages as $messageRef) {
-            try {
-                $result = $this->processOrderConfirmation($messageRef['id']);
-                $summary[$result === 'success' ? 'order_confirmation_success' : 'order_confirmation_skipped']++;
-                if ($this->labelProcessedMessage($messageRef['id'])) {
-                    $summary['order_confirmation_labeled']++;
-                }
-            } catch (Throwable $e) {
-                $summary['errors']++;
-                $errorDetail = "注文確認メール処理失敗: message_id={$messageRef['id']}, {$e->getMessage()}";
-                $summary['error_details'][] = $errorDetail;
-                $this->logger->error($errorDetail);
-            }
-        }
+        $this->logger->info('注文確認メール検索候補件数: ' . count($orderMessages));
+        $this->processMessageCandidates(
+            $orderMessages,
+            $orderSearchLimit,
+            fn (string $messageId): string => $this->processOrderConfirmation($messageId),
+            '注文確認メール処理失敗',
+            'order_confirmation',
+            $summary
+        );
 
         $receiptMessages = $kimuraSearchLimit > 0
             ? $this->gmail->searchMessages($this->gmailSearchQuery(
                 trim((string) ($this->config['ramen_kimura_mail_order_subject'] ?? 'ご注文を承りました')),
                 (string) ($this->config['ramen_kimura_mail_order_from'] ?? 'tobe.kimura@gmail.com')
-            ), $kimuraSearchLimit)
+            ), $kimuraCandidateLimit)
             : [];
-        $this->logger->info(self::KIMURA_SHOP . '「ご注文を承りました」メール検索件数: ' . count($receiptMessages));
-        $summary['receipt_found'] = count($receiptMessages);
-        $this->logger->info('注文受付メール検索件数: ' . count($receiptMessages));
-
-        foreach ($receiptMessages as $messageRef) {
-            try {
-                $result = $this->processOrderWithoutTicket($messageRef['id'], self::KIMURA_SHOP);
-                $summary[$result === 'success' ? 'receipt_success' : 'receipt_skipped']++;
-                if ($this->labelProcessedMessage($messageRef['id'])) {
-                    $summary['receipt_labeled']++;
-                }
-            } catch (Throwable $e) {
-                $summary['errors']++;
-                $errorDetail = "注文受付メール処理失敗: message_id={$messageRef['id']}, {$e->getMessage()}";
-                $summary['error_details'][] = $errorDetail;
-                $this->logger->error($errorDetail);
-            }
-        }
+        $this->logger->info(self::KIMURA_SHOP . '「ご注文を承りました」メール検索候補件数: ' . count($receiptMessages));
+        $this->processMessageCandidates(
+            $receiptMessages,
+            $kimuraSearchLimit,
+            fn (string $messageId): string => $this->processOrderWithoutTicket($messageId, self::KIMURA_SHOP),
+            '注文受付メール処理失敗',
+            'receipt',
+            $summary
+        );
 
         $kororiOrderLimit = $this->kororiOrderSearchLimit($kororiSearchLimit);
+        $kororiOrderCandidateLimit = $this->proportionalCandidateLimit(
+            $kororiCandidateLimit,
+            $kororiOrderLimit,
+            $kororiSearchLimit
+        );
         $kororiMessages = $kororiOrderLimit > 0
             ? $this->gmail->searchMessages($this->gmailSearchQuery(
                 (string) ($this->config['korori_mail_order_subject'] ?? 'おむすびランチ ご注文・お支払いのご案内'),
                 (string) ($this->config['korori_mail_order_from'] ?? 'createone.vn@gmail.com')
-            ), $kororiOrderLimit)
+            ), $kororiOrderCandidateLimit)
             : [];
-        $summary['order_confirmation_found'] += count($kororiMessages);
-        $this->logger->info(self::KORORI_SHOP . '注文メール検索件数: ' . count($kororiMessages));
-        foreach ($kororiMessages as $messageRef) {
-            try {
-                $result = $this->processOrderWithoutTicket($messageRef['id'], self::KORORI_SHOP);
-                $summary[$result === 'success' ? 'order_confirmation_success' : 'order_confirmation_skipped']++;
-                if ($this->labelProcessedMessage($messageRef['id'])) {
-                    $summary['order_confirmation_labeled']++;
-                }
-            } catch (Throwable $e) {
-                $summary['errors']++;
-                $errorDetail = self::KORORI_SHOP . "注文メール処理失敗: message_id={$messageRef['id']}, {$e->getMessage()}";
-                $summary['error_details'][] = $errorDetail;
-                $this->logger->error($errorDetail);
-            }
-        }
+        $this->logger->info(self::KORORI_SHOP . '注文メール検索候補件数: ' . count($kororiMessages));
+        $kororiOrderUsed = $this->processMessageCandidates(
+            $kororiMessages,
+            $kororiOrderLimit,
+            fn (string $messageId): string => $this->processOrderWithoutTicket($messageId, self::KORORI_SHOP),
+            self::KORORI_SHOP . '注文メール処理失敗',
+            'order_confirmation',
+            $summary
+        );
 
-        $kororiReceiptLimit = $kororiSearchLimit - count($kororiMessages);
-        $kororiReceipts = $kororiReceiptLimit > 0
+        $kororiReceiptLimit = $kororiSearchLimit - $kororiOrderUsed;
+        $kororiReceiptCandidateLimit = max(0, $kororiCandidateLimit - count($kororiMessages));
+        $kororiReceipts = $kororiReceiptLimit > 0 && $kororiReceiptCandidateLimit > 0
             ? $this->gmail->searchMessages($this->gmailSearchQuery(
                 'おむすびランチ お支払い確認のお知らせ',
                 (string) ($this->config['korori_mail_order_from'] ?? 'createone.vn@gmail.com')
-            ), $kororiReceiptLimit)
+            ), $kororiReceiptCandidateLimit)
             : [];
-        $summary['receipt_found'] += count($kororiReceipts);
-        $this->logger->info(self::KORORI_SHOP . '支払い確認メール検索件数: ' . count($kororiReceipts));
-        foreach ($kororiReceipts as $messageRef) {
-            try {
-                $result = $this->processKororiReceiptConfirmation($messageRef['id']);
-                $summary[$result === 'success' ? 'receipt_success' : 'receipt_skipped']++;
-                if ($this->labelProcessedMessage($messageRef['id'])) {
-                    $summary['receipt_labeled']++;
-                }
-            } catch (Throwable $e) {
-                $summary['errors']++;
-                $errorDetail = self::KORORI_SHOP . "支払い確認メール処理失敗: message_id={$messageRef['id']}, {$e->getMessage()}";
-                $summary['error_details'][] = $errorDetail;
-                $this->logger->error($errorDetail);
-            }
-        }
+        $this->logger->info(self::KORORI_SHOP . '支払い確認メール検索候補件数: ' . count($kororiReceipts));
+        $this->processMessageCandidates(
+            $kororiReceipts,
+            $kororiReceiptLimit,
+            fn (string $messageId): string => $this->processKororiReceiptConfirmation($messageId),
+            self::KORORI_SHOP . '支払い確認メール処理失敗',
+            'receipt',
+            $summary
+        );
 
         $this->logger->info('初期レコード作成件数: ' . $summary['initial_created']);
         $this->logger->info('注文確認メール処理成功件数: ' . $summary['order_confirmation_success']);
@@ -148,6 +128,11 @@ final class LunchOrderService
         $this->logger->info('注文受付メール処理成功件数: ' . $summary['receipt_success']);
         $this->logger->info('注文受付メールスキップ件数: ' . $summary['receipt_skipped']);
         $this->logger->info('注文受付メールラベル付与件数: ' . $summary['receipt_labeled']);
+        $this->logger->info('認証拒否メールラベル付与件数: ' . $summary['rejected_labeled']);
+        $rejected = $summary['rejected_labeled'] + $summary['rejected_label_failures'];
+        if ($rejected > 0) {
+            $summary['error_details'][] = "送信元認証で拒否: {$rejected}件（隔離済み: {$summary['rejected_labeled']}件、ラベル付与失敗: {$summary['rejected_label_failures']}件）。個別の理由はバッチログを確認してください。";
+        }
         $this->logger->info('エラー件数: ' . $summary['errors']);
         $summary['recent_orders'] = $this->recentOrders(5);
 
@@ -195,6 +180,11 @@ final class LunchOrderService
         if ($processedLabelName !== '') {
             $terms[] = '-label:"' . str_replace('"', '\\"', $processedLabelName) . '"';
         }
+        $rejectedLabelName = trim((string) ($this->config['gmail_rejected_label_name'] ?? 'order-lunch-status-rejected'));
+        if ($rejectedLabelName === '') {
+            throw new RuntimeException('Gmail認証拒否ラベル名が未設定です');
+        }
+        $terms[] = '-label:"' . str_replace('"', '\\"', $rejectedLabelName) . '"';
 
         return implode(' ', $terms);
     }
@@ -241,6 +231,48 @@ final class LunchOrderService
         return $limits;
     }
 
+    /**
+     * @param array{int, int, int} $workLimits
+     * @return array{int, int, int}
+     */
+    private function candidateSearchLimits(array $workLimits): array
+    {
+        $workBudget = array_sum($workLimits);
+        if ($workBudget < 1) {
+            return [0, 0, 0];
+        }
+
+        $defaultCandidateBudget = min($workBudget * 10, 10000);
+        $candidateBudget = min(10000, (int) ($this->config['gmail_max_candidates_per_run'] ?? $defaultCandidateBudget));
+        if ($candidateBudget <= $workBudget) {
+            throw new RuntimeException('Gmail検索候補件数の上限は処理件数の上限より大きくしてください');
+        }
+
+        $limits = [];
+        foreach ($workLimits as $workLimit) {
+            $limits[] = intdiv($candidateBudget * $workLimit, $workBudget);
+        }
+
+        $remainder = $candidateBudget - array_sum($limits);
+        foreach ($workLimits as $index => $workLimit) {
+            if ($workLimit > 0 && $remainder > 0) {
+                $limits[$index]++;
+                $remainder--;
+            }
+        }
+
+        return $limits;
+    }
+
+    private function proportionalCandidateLimit(int $candidateBudget, int $workLimit, int $workBudget): int
+    {
+        if ($candidateBudget < 1 || $workLimit < 1 || $workBudget < 1) {
+            return 0;
+        }
+
+        return intdiv($candidateBudget * $workLimit + $workBudget - 1, $workBudget);
+    }
+
     private function kororiOrderSearchLimit(int $budget): int
     {
         if ($budget !== 1) {
@@ -274,6 +306,85 @@ final class LunchOrderService
         $this->logger->info("Gmail処理済みラベル付与: label={$labelName}, message_id={$messageId}");
 
         return true;
+    }
+
+    /**
+     * @param list<array{id:string,threadId:string}> $messages
+     * @param callable(string):string $processor
+     * @param array<string, mixed> $summary
+     */
+    private function processMessageCandidates(
+        array $messages,
+        int $workLimit,
+        callable $processor,
+        string $errorPrefix,
+        string $summaryPrefix,
+        array &$summary
+    ): int {
+        $used = 0;
+        foreach ($messages as $messageRef) {
+            if ($used >= $workLimit) {
+                break;
+            }
+
+            try {
+                $result = $processor($messageRef['id']);
+                $summary[$summaryPrefix . ($result === 'success' ? '_success' : '_skipped')]++;
+                if ($this->labelProcessedMessage($messageRef['id'])) {
+                    $summary[$summaryPrefix . '_labeled']++;
+                }
+            } catch (GmailMessageRejectedException $e) {
+                $this->recordRejectedMessage($messageRef['id'], $errorPrefix, $e, $summary);
+                continue;
+            } catch (Throwable $e) {
+                $this->recordError(
+                    "{$errorPrefix}: message_id={$messageRef['id']}, {$e->getMessage()}",
+                    $summary
+                );
+            }
+
+            $used++;
+            $summary[$summaryPrefix . '_found']++;
+        }
+
+        return $used;
+    }
+
+    /** @param array<string, mixed> $summary */
+    private function recordRejectedMessage(
+        string $messageId,
+        string $errorPrefix,
+        GmailMessageRejectedException $exception,
+        array &$summary
+    ): void {
+        $summary['errors']++;
+        $this->logger->error("{$errorPrefix}: message_id={$messageId}, {$exception->getMessage()}");
+
+        $labelName = trim((string) ($this->config['gmail_rejected_label_name'] ?? 'order-lunch-status-rejected'));
+        try {
+            if ($labelName === '') {
+                throw new RuntimeException('Gmail認証拒否ラベル名が未設定です');
+            }
+            $this->gmail->addLabel($messageId, $labelName);
+            $summary['rejected_labeled']++;
+            $this->logger->warn("Gmail認証拒否ラベル付与: label={$labelName}, message_id={$messageId}");
+        } catch (Throwable $e) {
+            $error = "Gmail認証拒否ラベル付与失敗: message_id={$messageId}, {$e->getMessage()}";
+            $summary['errors']++;
+            $summary['rejected_label_failures']++;
+            $this->logger->error($error);
+            if ($summary['rejected_label_failures'] === 1) {
+                $summary['error_details'][] = $error;
+            }
+        }
+    }
+
+    /** @param array<string, mixed> $summary */
+    private function recordError(string $errorDetail, array &$summary): void
+    {
+        $summary['errors']++;
+        $summary['error_details'][] = $errorDetail;
+        $this->logger->error($errorDetail);
     }
 
     private function processOrderConfirmation(string $messageId): string
