@@ -18,6 +18,8 @@ jobs:
           composer install --no-dev --no-plugins --no-scripts --prefer-dist --no-interaction --optimize-autoloader
           composer check-platform-reqs --no-dev
           php tests/OrderMailDkimVerifierTest.php
+          php -d disable_functions=sodium_crypto_sign_verify_detached tests/OrderMailDkimVerifierTest.php
+          php -d disable_functions=sodium_crypto_sign_verify_detached,openssl_pkey_new tests/OrderMailDkimVerifierTest.php
 
       - name: Deploy to Hostinger
         uses: appleboy/scp-action@ff85246acaad7bdce478db94a363cd2bf7c90345

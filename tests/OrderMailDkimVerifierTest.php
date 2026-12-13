@@ -70,12 +70,16 @@ $verifier = new OrderMailDkimVerifier($resolver);
 $address = 'joe@football.example.com';
 $ed25519Mail = $ed25519Signature . "\n" . $message;
 $rsaMail = $rsaSignature . "\n" . $message;
-$verifier->assertVerified($ed25519Mail, $address);
 $verifier->assertVerified($rsaMail, $address);
+// An unavailable Ed25519 verifier must not block a valid RSA signature.
+$verifier->assertVerified($ed25519Signature . "\n" . $rsaMail, $address);
 
 foreach ([
     $message,
     str_replace('Is dinner ready?', 'Dinner', $rsaMail),
+    str_replace('s=test;', 's=brisbane;', $rsaMail), // RSA signature with an Ed25519 key
+    str_replace('s=brisbane;', 's=test;', $ed25519Mail),
+    str_replace('b=/gCr', 'b=', $ed25519Mail), // truncated signature
     $ed25519Mail . "\nChanged body",
     str_replace('v=1;', 'v=1; l=1;', $ed25519Mail),
     str_replace('s=brisbane;', 's=brisbane; s=brisbane;', $ed25519Mail),
@@ -86,6 +90,19 @@ foreach ([
     expectMailRejection(static fn () => $verifier->assertVerified($invalidMail, $address));
 }
 
+// Apply the same DNS key policy before selecting either Ed25519 verifier.
+$edHost = 'brisbane._domainkey.football.example.com';
+foreach ([
+    'v=DKIM1; k=ed25519; p=',
+    'v=DKIM1; k=ed25519; p=YQ==',
+    $records[$edHost] . '; t=y',
+    $records[$edHost] . '; h=sha1',
+] as $invalidRecord) {
+    $resolver->records[$edHost] = $invalidRecord;
+    expectMailRejection(static fn () => $verifier->assertVerified($ed25519Mail, $address));
+}
+$resolver->records[$edHost] = $records[$edHost];
+
 $resolver->lookups = [];
 $otherDomain = str_replace('d=football.example.com', 'd=shopping.example.net', $rsaMail);
 expectMailRejection(static fn () => $verifier->assertVerified($otherDomain, $address));
@@ -94,26 +111,28 @@ if ($resolver->lookups !== []) {
 }
 
 $resolver->temporaryFailure = 'test._domainkey.football.example.com';
-try {
-    $verifier->assertVerified($rsaMail, $address);
-    throw new LogicException('A transient DNS failure must stop this attempt');
-} catch (GmailMessageRejectedException $e) {
-    throw new LogicException('A transient DNS failure must be retried', 0, $e);
-} catch (RuntimeException $e) {
-    if ($e->getMessage() !== 'Temporary DNS error') {
-        throw $e;
-    }
-}
-$verifier->assertVerified($rsaSignature . "\n" . $ed25519Mail, $address);
+expectRetryableError(static fn () => $verifier->assertVerified($rsaMail, $address), 'Temporary DNS error');
 $resolver->temporaryFailure = null;
 unset($resolver->records['test._domainkey.football.example.com']);
 expectMailRejection(static fn () => $verifier->assertVerified($rsaMail, $address));
 
-// Generate an ordinary MIME order with a deterministic test-only key. The expected bytes
-// below are independent of the verifier's body normalization, including across chunk boundaries.
-$pair = sodium_crypto_sign_seed_keypair(hash('sha256', 'order mail test-only signing key', true));
-$resolver->records['shop._domainkey.football.example.com'] = 'v=DKIM1; k=ed25519; p='
-    . base64_encode(sodium_crypto_sign_publickey($pair));
+if (!function_exists('sodium_crypto_sign_verify_detached')
+    && (!defined('OPENSSL_KEYTYPE_ED25519') || !function_exists('openssl_pkey_new'))) {
+    expectRetryableError(static fn () => $verifier->assertVerified($ed25519Mail, $address), 'Ed25519');
+    echo "Order mail DKIM verifier test passed (RSA only)\n";
+    return;
+}
+
+$verifier->assertVerified($ed25519Mail, $address);
+expectMailRejection(static fn () => $verifier->assertVerified(
+    str_replace('Is dinner ready?', 'Dinner', $ed25519Mail), $address
+));
+$resolver->temporaryFailure = 'test._domainkey.football.example.com';
+$verifier->assertVerified($rsaSignature . "\n" . $ed25519Mail, $address);
+$resolver->temporaryFailure = null;
+
+// Fixed test signatures let the same MIME and chunk-boundary cases run without Sodium.
+$resolver->records['shop._domainkey.football.example.com'] = 'v=DKIM1; k=ed25519; p=GlpEY00zTtW4JMrJa4Kr65oZCUVfDktTn5Md7T4bD3k=';
 $line = str_repeat('x', 32765);
 $body = "\r\n" . $line . "     \t order     \r\n" . str_repeat("\r\n", 12000);
 $headers = [
@@ -124,23 +143,19 @@ $headers = [
     'Content-Transfer-Encoding: 7bit',
 ];
 foreach ([
-    'simple' => "\r\n" . $line . "     \t order     \r\n",
-    'relaxed' => "\r\n" . $line . " order\r\n",
-] as $mode => $canonicalBody) {
+    'simple' => [
+        "\r\n" . $line . "     \t order     \r\n",
+        '2+31wvz8N4lJg+ZJHC6rMyKB7KA7xN/eUuERMyRckjgHoFs6pyeLKIKgWWcv2YP3Ner+ICPmT08bEcJadKnoCQ==',
+    ],
+    'relaxed' => [
+        "\r\n" . $line . " order\r\n",
+        '/tnx4W4gGfDzmd8myKBmMxmPFVH8hi8v0busWGQoMKS66ayQBBEcRPZz6vwvPMJ3XhPr/Bf4LSIYGhnqR6OdCw==',
+    ],
+] as $mode => [$canonicalBody, $encoded]) {
     $signatureHeader = 'DKIM-Signature: v=1; a=ed25519-sha256; c=' . $mode . '/' . $mode
         . '; d=football.example.com; s=shop; x_note=part-b=value; b=;'
         . ' h=from:subject:mime-version:content-type:content-transfer-encoding; bh='
         . base64_encode(hash('sha256', $canonicalBody, true));
-    $canonicalHeaders = [...$headers, $signatureHeader];
-    if ($mode === 'relaxed') {
-        foreach ($canonicalHeaders as &$header) {
-            [$name, $value] = explode(': ', $header, 2);
-            $header = strtolower($name) . ':' . $value;
-        }
-        unset($header);
-    }
-    $digest = hash('sha256', implode("\r\n", $canonicalHeaders), true);
-    $encoded = base64_encode(sodium_crypto_sign_detached($digest, sodium_crypto_sign_secretkey($pair)));
     // FWS around the signature value is removed from the signed bytes. Text in other tags is retained.
     $wireHeader = str_replace('; b=;', "; b=\r\n \t" . $encoded . " \t;", $signatureHeader);
     $signedOrder = $wireHeader . "\r\n" . implode("\r\n", $headers) . "\r\n\r\n" . $body;
@@ -151,6 +166,21 @@ foreach ([
 }
 
 echo "Order mail DKIM verifier test passed\n";
+
+function expectRetryableError(Closure $check, string $reason): void
+{
+    try {
+        $check();
+    } catch (GmailMessageRejectedException $e) {
+        throw new LogicException('A temporary failure must not quarantine the message', 0, $e);
+    } catch (RuntimeException $e) {
+        if (!str_contains($e->getMessage(), $reason)) {
+            throw $e;
+        }
+        return;
+    }
+    throw new LogicException('Expected a retryable verification error');
+}
 
 function expectMailRejection(Closure $check): void
 {

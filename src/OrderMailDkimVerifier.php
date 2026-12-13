@@ -28,7 +28,6 @@ final class OrderMailDkimVerifier
         }
         require_once $autoload;
         if (!class_exists(DkimMessageParser::class) || !function_exists('openssl_verify')
-            || !function_exists('sodium_crypto_sign_verify_detached')
             || ($this->resolver === null && !function_exists('dns_get_record'))) {
             throw new RuntimeException('DKIM検証に必要なPHP機能を利用できません');
         }
@@ -84,7 +83,7 @@ final class OrderMailDkimVerifier
                     return;
                 }
             } catch (RuntimeException $e) {
-                // Another eligible signature can still succeed if this selector has a transient DNS error.
+                // Another signature may use a different selector or a supported algorithm.
                 $temporaryError = $e;
             }
         }
@@ -134,29 +133,57 @@ final class OrderMailDkimVerifier
         }
 
         $records = $this->resolver === null ? $this->lookupTxt($host) : $this->resolver->txt($host);
-        if (count($records) !== 1 || $this->uniqueTags($records[0]) === []) {
-            return false;
-        }
+        $keyTags = count($records) === 1 ? $this->uniqueTags($records[0]) : [];
         $parser = new DkimPublicKeyParser();
-        $key = $parser->parse($records[0]);
-        if ($key === null || $parser->policyError($key['tags'], $tags['a'], $identity) !== null
-            || in_array('y', explode(':', strtolower($key['tags']['t'] ?? '')), true)) {
+        if (($keyTags['p'] ?? '') === '' || $parser->policyError($keyTags, $tags['a'], $identity) !== null
+            || in_array('y', explode(':', strtolower($keyTags['t'] ?? '')), true)) {
             return false;
         }
         $signedData = $this->signedHeaderData($message['fields'], $signature, $signed, $headerMode);
         if ($tags['a'] === 'ed25519-sha256') {
-            // RFC 8463 section 3 signs the SHA-256 digest of the canonicalized headers.
-            return strlen($signatureBytes) === SODIUM_CRYPTO_SIGN_BYTES
-                && sodium_crypto_sign_verify_detached($signatureBytes, hash('sha256', $signedData, true), $key['rawPublicKey']);
+            return $this->verifyEd25519($signedData, $signatureBytes, $keyTags['p']);
         }
 
+        $key = $parser->parse($records[0]);
+        if ($key === null) {
+            return false;
+        }
         $publicKey = openssl_pkey_get_public($key['pem']);
         $details = $publicKey === false ? false : openssl_pkey_get_details($publicKey);
         if ($details === false || $details['type'] !== OPENSSL_KEYTYPE_RSA || $details['bits'] < 1024
             || strlen($signatureBytes) !== intdiv($details['bits'] + 7, 8)) {
             return false;
         }
-        $verified = openssl_verify($signedData, $signatureBytes, $publicKey, OPENSSL_ALGO_SHA256);
+        return $this->verifyOpenSsl($signedData, $signatureBytes, $publicKey, OPENSSL_ALGO_SHA256);
+    }
+
+    private function verifyEd25519(string $signedData, string $signature, string $encodedKey): bool
+    {
+        // The library's Ed25519 key parser uses Sodium constants even when verifying with OpenSSL.
+        $rawKey = base64_decode($encodedKey, true);
+        if ($rawKey === false || strlen($rawKey) !== 32 || strlen($signature) !== 64) {
+            return false;
+        }
+
+        // RFC 8463 §3 signs the SHA-256 digest of the canonicalized headers.
+        $digest = hash('sha256', $signedData, true);
+        if (function_exists('sodium_crypto_sign_verify_detached')) {
+            return sodium_crypto_sign_verify_detached($signature, $digest, $rawKey);
+        }
+        if (!defined('OPENSSL_KEYTYPE_ED25519') || !function_exists('openssl_pkey_new')) {
+            throw new RuntimeException('Ed25519のDKIM署名検証にはSodiumまたはEd25519対応のOpenSSLが必要です');
+        }
+        $publicKey = openssl_pkey_new(['ed25519' => ['pub_key' => $rawKey]]);
+        if ($publicKey === false) {
+            throw new RuntimeException('OpenSSLでEd25519のDKIM公開鍵を読み込めません');
+        }
+        // PHP 8.4+ uses algorithm 0 for Ed25519 so OpenSSL does not hash the digest again.
+        return $this->verifyOpenSsl($digest, $signature, $publicKey, 0);
+    }
+
+    private function verifyOpenSsl(string $data, string $signature, OpenSSLAsymmetricKey $publicKey, int $algorithm): bool
+    {
+        $verified = openssl_verify($data, $signature, $publicKey, $algorithm);
         if ($verified === -1 || $verified === false) {
             throw new RuntimeException('OpenSSLで注文メール署名を検証できません');
         }
