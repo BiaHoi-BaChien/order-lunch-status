@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+require_once __DIR__ . '/src/require_php_version.php';
 require_once __DIR__ . '/src/Logger.php';
 require_once __DIR__ . '/src/GmailClient.php';
 require_once __DIR__ . '/src/GmailMessageAuthenticator.php';

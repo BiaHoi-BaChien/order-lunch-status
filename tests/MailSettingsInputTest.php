@@ -8,7 +8,7 @@ require_once __DIR__ . '/../src/EnvFileEditor.php';
 $directory = sys_get_temp_dir() . '/order-lunch-status-settings-' . bin2hex(random_bytes(6));
 mkdir($directory);
 mkdir($directory . '/src');
-$files = ['mail_settings.php', 'src/EnvFileEditor.php', 'src/MailSettingsAuth.php', 'src/MailSettingsLoginLimiter.php'];
+$files = ['mail_settings.php', 'src/require_php_version.php', 'src/EnvFileEditor.php', 'src/MailSettingsAuth.php', 'src/MailSettingsLoginLimiter.php'];
 foreach ($files as $file) {
     copy(__DIR__ . '/../' . $file, $directory . '/' . $file);
 }

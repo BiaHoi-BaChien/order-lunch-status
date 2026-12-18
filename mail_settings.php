@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+require_once __DIR__ . '/src/require_php_version.php';
 require_once __DIR__ . '/src/EnvFileEditor.php';
 require_once __DIR__ . '/src/MailSettingsAuth.php';
 require_once __DIR__ . '/src/MailSettingsLoginLimiter.php';
