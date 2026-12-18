@@ -7,7 +7,7 @@ $directory = sys_get_temp_dir() . '/mail-settings-login-' . bin2hex(random_bytes
 mkdir($directory, 0700);
 mkdir($directory . '/src', 0700);
 mkdir($directory . '/credentials', 0700);
-$files = ['mail_settings.php', 'src/EnvFileEditor.php', 'src/MailSettingsAuth.php', 'src/MailSettingsLoginLimiter.php'];
+$files = ['mail_settings.php', 'src/require_php_version.php', 'src/EnvFileEditor.php', 'src/MailSettingsAuth.php', 'src/MailSettingsLoginLimiter.php'];
 foreach ($files as $file) {
     copy(__DIR__ . '/../' . $file, $directory . '/' . $file);
 }

@@ -6,7 +6,6 @@ require_once __DIR__ . '/../src/LunchOrderService.php';
 
 $service = (new ReflectionClass(LunchOrderService::class))->newInstanceWithoutConstructor();
 $method = new ReflectionMethod(LunchOrderService::class, 'mappedProperties');
-$method->setAccessible(true);
 
 $payload = $method->invoke(
     $service,

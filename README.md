@@ -2,9 +2,13 @@
 
 Gmailから松屋、RAMEN KIMURA、おむすび屋KORORIのお弁当注文メールを検索し、Notionの「お弁当注文状況」データソースと「お弁当購入チケット管理」データソースを更新するPHP CLIバッチです。
 
-## 実行
+## 動作環境
 
-PHP 8.2以上とOpenSSL拡張、DNSのTXTレコード照会を使用します。Sodiumが無効でもバッチは実行できます。Hostingerへのデプロイ時はGitHub Actionsが依存ライブラリを `src/vendor` に配置するため、cronでSodiumを読み込む設定は不要です。
+バッチ（cronを含む）、Gmail認証、メール設定画面には **PHP 8.5 以上** が必要です。CLIとWebサーバーの両方で使用するPHPのバージョンを確認してください。
+
+バッチはOpenSSL拡張とDNSのTXTレコード照会を使用します。Sodiumが無効でもバッチは実行できます。Hostingerへのデプロイ時はGitHub Actionsが依存ライブラリを `src/vendor` に配置するため、cronでSodiumを読み込む設定は不要です。
+
+## 実行
 
 ローカルでは初回と `composer.lock` 更新時に `composer install --no-dev` を実行してください。`dachs/mail-auth` はSodium拡張を必須と宣言しているため、Sodiumがない環境で直接インストールする場合は `composer install --no-dev --ignore-platform-req=ext-sodium` を使用します。
 
@@ -85,7 +89,7 @@ MAIL_MATSUYA_NOTION_PROPERTY_MAPPINGS_PATH=
 
 各FROM設定には、店舗の許可済み送信元アドレスを `|` または `｜` 区切りで指定します。注文メールの解析前に、Gmail APIの同じメッセージIDから取得した原文のDKIM署名を検証します。単一のFromが許可リストと一致し、そのドメインの署名が件名、本文全体、および存在する日付・MIME解釈用ヘッダーをカバーしていることが必要です。メールに書かれた認証結果やSPFの成功だけでは注文を処理しません。
 
-RSA署名はOpenSSLで検証します。Ed25519署名はSodiumの検証関数が使えればSodiumで、使えなければPHP 8.4以上のEd25519対応OpenSSLで検証します。どちらでもEd25519を検証できない場合は、同じメールの別の署名を試します。検証機能の不足で有効な署名を確認できなかったメールは注文に反映せず、処理済み・拒否のどちらのラベルも付けずに次回以降の検索で再試行します。
+RSA署名はOpenSSLで検証します。Ed25519署名はSodiumの検証関数が使えればSodiumで、使えなければEd25519対応のOpenSSLで検証します。どちらでもEd25519を検証できない場合は、同じメールの別の署名を試します。検証機能の不足で有効な署名を確認できなかったメールは注文に反映せず、処理済み・拒否のどちらのラベルも付けずに次回以降の検索で再試行します。
 
 `GMAIL_PROCESSED_LABEL_NAME` は処理済みメールへ付けるGmailラベル名です。空にすると処理済みラベルの付与と検索除外を無効化します。送信元や署名の検証で拒否したメールには `GMAIL_REJECTED_LABEL_NAME` を付け、以後の通常検索から除外します。拒否ラベルは処理済みラベルと異なる名前が必要です。本文解析、Gmail APIやNotion更新の一時的なエラーは次回以降に再試行します。
 
@@ -246,6 +250,8 @@ SLACK_WEBHOOK_URL=
 ## cron例
 
 cronと同じPHPで `php tests/OrderMailDkimVerifierTest.php` を実行すると、GmailやNotionに接続せずに署名検証を確認できます。成功時に `(RSA only)` と表示される場合、そのPHPではRSA署名のみ検証できます。
+
+`/usr/bin/php` は、設置先のPHP 8.5 以上の実行ファイルのパスに置き換えてください。
 
 ```cron
 0 * * * * cd /path/to/project && /usr/bin/php batch_lunch_order.php

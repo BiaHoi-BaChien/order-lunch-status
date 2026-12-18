@@ -13,6 +13,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
 
+      - name: Set up PHP 8.5
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # v2.41.0
+        with:
+          php-version: '8.5'
+          extensions: mbstring, openssl, sodium
+          coverage: none
+
       - name: Install and check mail signature verifier
         run: |
           composer install --no-dev --no-plugins --no-scripts --prefer-dist --no-interaction --optimize-autoloader
