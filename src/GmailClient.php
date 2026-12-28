@@ -89,9 +89,15 @@ final class GmailClient
         $images = [];
         $qrContentIds = [];
         $payload = $message['payload'] ?? null;
-        if (is_array($payload)) {
-            $this->collectQrContentIds($payload, $qrContentIds);
-            $this->collectInlineImages($messageId, $payload, $qrContentIds, $images);
+        if (!is_array($payload)) {
+            return null;
+        }
+
+        // 添付画像がHTMLより先に届く場合もあるため、先にHTML内の参照先を集める。
+        $this->collectHtmlImages($payload, $images, $qrContentIds);
+        $this->collectInlineImages($messageId, $payload, $qrContentIds, $images);
+        if (count($images) < 2) {
+            return $images[0] ?? null;
         }
 
         $qrImages = array_values(array_filter(
@@ -100,13 +106,6 @@ final class GmailClient
         ));
         if (count($qrImages) === 1) {
             return $qrImages[0];
-        }
-        if (count($images) === 1) {
-            return $images[0];
-        }
-
-        if (count($images) === 0) {
-            return null;
         }
 
         throw new RuntimeException('メールのQR画像を一意に特定できません');
@@ -315,8 +314,6 @@ final class GmailClient
                         . (in_array($contentId, $qrContentIds, true) ? ' QRコード' : '')),
                 ];
             }
-        } elseif ($mimeType === 'text/html' && is_string($part['body']['data'] ?? null)) {
-            $this->collectHtmlImages($this->decodeBase64Url($part['body']['data']), $images);
         }
 
         foreach (($part['parts'] ?? []) as $child) {
@@ -327,38 +324,28 @@ final class GmailClient
     }
 
     /**
+     * @param list<array{data?:string,mime_type?:string,url?:string,description:string}> $images
      * @param list<string> $qrContentIds
      */
-    private function collectQrContentIds(array $part, array &$qrContentIds): void
+    private function collectHtmlImages(array $part, array &$images, array &$qrContentIds): void
     {
         if (strtolower((string) ($part['mimeType'] ?? '')) === 'text/html'
             && is_string($part['body']['data'] ?? null)) {
-            $document = new DOMDocument();
-            $previous = libxml_use_internal_errors(true);
-            $document->loadHTML('<?xml encoding="UTF-8">' . $this->decodeBase64Url($part['body']['data']), LIBXML_NOERROR | LIBXML_NOWARNING);
-            libxml_clear_errors();
-            libxml_use_internal_errors($previous);
-
-            foreach ($document->getElementsByTagName('img') as $image) {
-                $description = trim($image->getAttribute('alt') . ' ' . $image->getAttribute('title'));
-                $src = (string) $image->getAttribute('src');
-                if (stripos($description, 'qr') !== false && str_starts_with(strtolower($src), 'cid:')) {
-                    $qrContentIds[] = strtolower(trim(substr($src, 4), '<> '));
-                }
-            }
+            $this->parseHtmlImages($this->decodeBase64Url($part['body']['data']), $images, $qrContentIds);
         }
 
         foreach (($part['parts'] ?? []) as $child) {
             if (is_array($child)) {
-                $this->collectQrContentIds($child, $qrContentIds);
+                $this->collectHtmlImages($child, $images, $qrContentIds);
             }
         }
     }
 
     /**
      * @param list<array{data?:string,mime_type?:string,url?:string,description:string}> $images
+     * @param list<string> $qrContentIds
      */
-    private function collectHtmlImages(string $html, array &$images): void
+    private function parseHtmlImages(string $html, array &$images, array &$qrContentIds): void
     {
         $document = new DOMDocument();
         $previous = libxml_use_internal_errors(true);
@@ -369,6 +356,10 @@ final class GmailClient
         foreach ($document->getElementsByTagName('img') as $image) {
             $src = (string) $image->getAttribute('src');
             $description = trim($image->getAttribute('alt') . ' ' . $image->getAttribute('title'));
+            if (stripos($description, 'qr') !== false && str_starts_with(strtolower($src), 'cid:')) {
+                $qrContentIds[] = strtolower(trim(substr($src, 4), '<> '));
+                continue;
+            }
             if (preg_match('/^data:(image\/[a-z0-9.+-]+);base64,(.+)$/is', $src, $match) === 1) {
                 $data = base64_decode(preg_replace('/\s+/', '', $match[2]) ?? $match[2], true);
                 if ($data === false) {

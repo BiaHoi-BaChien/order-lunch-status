@@ -7,9 +7,9 @@ $limiterSource = (string) file_get_contents(__DIR__ . '/../src/MailSettingsLogin
 $gitignore = (string) file_get_contents(__DIR__ . '/../.gitignore');
 $credentialsAccess = (string) file_get_contents(__DIR__ . '/../credentials/.htaccess');
 
-assertContains('if (!$passwordConfigured)', $source);
+assertContains('if (!$auth->isConfigured())', $source);
 assertContains('session_regenerate_id(true)', $source);
-assertContains("return 'mail_settings.php';", $source);
+assertContains("header('Location: mail_settings.php');", $source);
 assertContains('MAIL_SETTINGS_LOGIN_LIMITER_PATH', $source);
 assertContains('/credentials/mail-settings-login-limiter/state.json', $source);
 assertNotContains('sys_get_temp_dir()', $source);

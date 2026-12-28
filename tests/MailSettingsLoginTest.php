@@ -52,6 +52,12 @@ try {
     assertSame(true, str_contains($unavailable['html'], 'ログインを一時的に利用できません。'));
     rmdir($statePath);
 
+    file_put_contents($directory . '/.env', "MAIL_SETTINGS_PASSWORD_HASH=\n");
+    $unconfigured = login($directory, 'test-password');
+    assertSame(503, $unconfigured['status']);
+    assertSame(false, $unconfigured['authenticated']);
+    assertSame(true, str_contains($unconfigured['html'], 'MAIL_SETTINGS_PASSWORD_HASH を設定するまで'));
+
     echo "Mail settings login test passed\n";
 } finally {
     foreach (glob($directory . '/src/*') ?: [] as $file) {
