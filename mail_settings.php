@@ -48,9 +48,8 @@ $envFileValues['MAIL_RAMEN_KIMURA_ORDER_SUBJECT'] = in_array($kimuraSubject, [''
     ? $defaults['MAIL_RAMEN_KIMURA_ORDER_SUBJECT']
     : $kimuraSubject;
 $auth = MailSettingsAuth::fromEnvironment($envFileValues);
-$passwordConfigured = $auth->isConfigured();
 
-if (!$passwordConfigured) {
+if (!$auth->isConfigured()) {
     http_response_code(503);
     echo 'MAIL_SETTINGS_PASSWORD_HASH を設定するまで、この画面は利用できません。';
     exit;
@@ -60,7 +59,7 @@ if (empty($_SESSION['mail_settings_csrf'])) {
     $_SESSION['mail_settings_csrf'] = bin2hex(random_bytes(32));
 }
 
-if ($passwordConfigured && !($_SESSION['mail_settings_authenticated'] ?? false)) {
+if (!($_SESSION['mail_settings_authenticated'] ?? false)) {
     if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'login') {
         verifyCsrf((string) ($_POST['csrf'] ?? ''), (string) $_SESSION['mail_settings_csrf']);
         try {
@@ -77,7 +76,7 @@ if ($passwordConfigured && !($_SESSION['mail_settings_authenticated'] ?? false))
                     throw new RuntimeException('ログインセッションを更新できません');
                 }
                 $_SESSION['mail_settings_authenticated'] = true;
-                header('Location: ' . requestPath());
+                header('Location: mail_settings.php');
                 exit;
             }
 
@@ -150,11 +149,6 @@ try {
 }
 
 renderSettings($settingGroups, $values, (string) $_SESSION['mail_settings_csrf'], $message, $error);
-
-function requestPath(): string
-{
-    return 'mail_settings.php';
-}
 
 /** @param array<string, string> $environment */
 function mailSettingsLoginLimiterPath(string $projectDirectory, array $environment): string

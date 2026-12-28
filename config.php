@@ -86,34 +86,12 @@ function envPositiveInt(string $key, int $default, int $max): int
         return $default;
     }
 
-    if (preg_match('/^[1-9]\d*$/', $value) !== 1) {
-        throw new RuntimeException("環境変数 {$key} は 1 以上 {$max} 以下の整数を指定してください");
-    }
-
     $intValue = (int) $value;
-    if ($intValue > $max) {
+    if (preg_match('/^[1-9]\d*$/', $value) !== 1 || $intValue > $max) {
         throw new RuntimeException("環境変数 {$key} は 1 以上 {$max} 以下の整数を指定してください");
     }
 
     return $intValue;
-}
-
-/**
- * @return list<string>
- */
-function envList(string $key, array $default): array
-{
-    $value = getenv($key);
-    if ($value === false || $value === '') {
-        return array_values($default);
-    }
-
-    $items = array_values(array_filter(
-        array_map('trim', explode('|', $value)),
-        static fn (string $item): bool => $item !== ''
-    ));
-
-    return $items === [] ? array_values($default) : $items;
 }
 
 /**
@@ -211,7 +189,7 @@ function projectPath(string $path): string
         return $path;
     }
 
-    return __DIR__ . '/' . ltrim($path, '/\\');
+    return __DIR__ . '/' . $path;
 }
 
 function logFilePath(string $unit, string $timezone): string
@@ -236,12 +214,12 @@ $runWindowEnabled = envBool('RUN_WINDOW_ENABLED', true);
 $runWindowStartHour = (int) envValue('RUN_WINDOW_START_HOUR', '9');
 $runWindowEndHour = (int) envValue('RUN_WINDOW_END_HOUR', '23');
 $matsuyaMailOrderFrom = envString('MAIL_MATSUYA_ORDER_FROM', 'matsuyavanphong@gmail.com');
-$matsuyaMailOrderSubject = trim(envValue('MAIL_MATSUYA_ORDER_SUBJECT', '【松屋フーズ】お弁当ご注文受付完了のお知らせ'));
+$matsuyaMailOrderSubject = trim(envString('MAIL_MATSUYA_ORDER_SUBJECT', ''));
 if (in_array($matsuyaMailOrderSubject, ['', 'フォームにご記入いただきありがとうございます'], true)) {
     $matsuyaMailOrderSubject = '【松屋フーズ】お弁当ご注文受付完了のお知らせ';
 }
 $ramenKimuraMailOrderFrom = envString('MAIL_RAMEN_KIMURA_ORDER_FROM', 'tobe.kimura@gmail.com');
-$ramenKimuraMailOrderSubject = trim(envValue('MAIL_RAMEN_KIMURA_ORDER_SUBJECT', 'ご注文を承りました'));
+$ramenKimuraMailOrderSubject = trim(envString('MAIL_RAMEN_KIMURA_ORDER_SUBJECT', ''));
 // 旧既定件名が残る設置先も、1通で受付が完了する新メールへ移行する。
 if (in_array($ramenKimuraMailOrderSubject, ['', '【お弁当注文確認】'], true)) {
     $ramenKimuraMailOrderSubject = 'ご注文を承りました';

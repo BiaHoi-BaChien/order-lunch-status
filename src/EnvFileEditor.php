@@ -90,10 +90,10 @@ final class EnvFileEditor
      */
     public static function listToEnv(array $items): string
     {
-        $items = array_values(array_filter(
+        $items = array_filter(
             array_map(static fn (string $item): string => trim($item), $items),
             static fn (string $item): bool => $item !== ''
-        ));
+        );
 
         return implode('|', $items);
     }
@@ -123,10 +123,6 @@ final class EnvFileEditor
 
     private static function encodeValue(string $value): string
     {
-        if ($value === '') {
-            return '';
-        }
-
         if (preg_match('/^\s|\s$/', $value) === 1 || str_contains($value, '#') || str_contains($value, '"')) {
             return '"' . str_replace('"', '\"', $value) . '"';
         }

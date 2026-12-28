@@ -26,7 +26,7 @@ final class LunchOrderService
     public function run(): array
     {
         $summary = [
-            'initial_created' => 0,
+            'initial_created' => $this->ensureInitialRecords(),
             'order_confirmation_found' => 0,
             'order_confirmation_success' => 0,
             'order_confirmation_skipped' => 0,
@@ -40,8 +40,6 @@ final class LunchOrderService
             'errors' => 0,
             'error_details' => [],
         ];
-
-        $summary['initial_created'] = $this->ensureInitialRecords();
 
         [$orderSearchLimit, $kimuraSearchLimit, $kororiSearchLimit] = $this->mailSearchLimits(
             (int) ($this->config['gmail_max_messages_per_run'] ?? 100)
@@ -59,7 +57,7 @@ final class LunchOrderService
         $this->processMessageCandidates(
             $orderMessages,
             $orderSearchLimit,
-            fn (string $messageId): string => $this->processOrderConfirmation($messageId),
+            $this->processOrderConfirmation(...),
             '注文確認メール処理失敗',
             'order_confirmation',
             $summary
@@ -115,7 +113,7 @@ final class LunchOrderService
         $this->processMessageCandidates(
             $kororiReceipts,
             $kororiReceiptLimit,
-            fn (string $messageId): string => $this->processKororiReceiptConfirmation($messageId),
+            $this->processKororiReceiptConfirmation(...),
             self::KORORI_SHOP . '支払い確認メール処理失敗',
             'receipt',
             $summary
@@ -162,7 +160,7 @@ final class LunchOrderService
         return $created;
     }
 
-    private function gmailSearchQuery(string $subject, string $from = ''): string
+    private function gmailSearchQuery(string $subject, string $from): string
     {
         $terms = [];
         $fromAddresses = array_values(array_filter(
@@ -392,9 +390,6 @@ final class LunchOrderService
         $message = $this->gmail->getMessage($messageId);
         $this->messageAuthenticator->assertAuthentic($message, (string) $this->config['matsuya_mail_order_from']);
         $order = $this->parser->parseOrderConfirmation($message);
-        if ($order['warn_previous_year']) {
-            $this->logger->warn("注文確認メールの日付が前年の可能性があります: date={$order['date']}, message_id={$messageId}");
-        }
         $url = $this->gmail->messageUrl($messageId);
 
         $page = $this->notion->findOrderByDate($order['date']);
@@ -434,15 +429,11 @@ final class LunchOrderService
             '受付確認メール' => ['url' => $url],
             'お弁当チケット' => ['relation' => [['id' => (string) $ticket['id']]]],
         ];
-        $mappedProperties = $this->mappedProperties(
+        // 追加設定が同名でも固定プロパティを優先する。
+        $properties += $this->mappedProperties(
             $this->config['mail_notion_property_mappings'] ?? [],
-            $order['mapped_fields'] ?? []
+            $order['mapped_fields']
         );
-        foreach ($mappedProperties as $property => $payload) {
-            if (!array_key_exists($property, $properties)) {
-                $properties[$property] = $payload;
-            }
-        }
 
         $this->notion->updateOrder((string) $page['id'], $properties);
 
@@ -522,7 +513,7 @@ final class LunchOrderService
             throw new RuntimeException("更新対象の日付レコードがありません: date={$receipt['date']}");
         }
         if ($this->selectName($page, 'お店') !== self::KORORI_SHOP
-            || preg_match('/(?:^|、)注文番号: (M\d{6}-\d+)(?=、|$)/u', $this->richTextValue($page, '備考'), $orderNo) !== 1
+            || preg_match('/(?:^|、)注文番号: (M\d{6}-\d+)(?=、|$)/u', $this->textValue($page, '備考', 'rich_text'), $orderNo) !== 1
             || $orderNo[1] !== $receipt['order_no']) {
             throw new RuntimeException("一致するおむすび屋KORORIの注文がありません: date={$receipt['date']}, order_no={$receipt['order_no']}");
         }
@@ -566,15 +557,15 @@ final class LunchOrderService
         for ($i = 0; $i < $days; $i++) {
             $date = $today->modify("+{$i} days");
             $dateText = $date->format('Y-m-d');
-            $page = $pagesByDate[$dateText] ?? null;
+            $page = $pagesByDate[$dateText] ?? [];
             $orders[] = [
                 'date' => $dateText,
                 'weekday' => $this->weekday($date),
-                'status' => is_array($page) ? ($this->selectName($page, '状況') ?? '未設定') : '未登録',
-                'shop' => is_array($page) ? ($this->selectName($page, 'お店') ?? '') : '',
-                'item_name' => is_array($page) ? $this->titleValue($page, '品名') : '',
-                'size' => is_array($page) ? ($this->selectName($page, 'サイズ') ?? '') : '',
-                'note' => is_array($page) ? $this->richTextValue($page, '備考') : '',
+                'status' => $page === [] ? '未登録' : ($this->selectName($page, '状況') ?? '未設定'),
+                'shop' => $this->selectName($page, 'お店') ?? '',
+                'item_name' => $this->textValue($page, '品名', 'title'),
+                'size' => $this->selectName($page, 'サイズ') ?? '',
+                'note' => $this->textValue($page, '備考', 'rich_text'),
             ];
         }
 
@@ -642,20 +633,10 @@ final class LunchOrderService
         return substr($value, 0, 10);
     }
 
-    private function titleValue(array $page, string $property): string
+    private function textValue(array $page, string $property, string $type): string
     {
         $value = '';
-        foreach (($page['properties'][$property]['title'] ?? []) as $text) {
-            $value .= $text['plain_text'] ?? $text['text']['content'] ?? '';
-        }
-
-        return $value;
-    }
-
-    private function richTextValue(array $page, string $property): string
-    {
-        $value = '';
-        foreach (($page['properties'][$property]['rich_text'] ?? []) as $text) {
+        foreach (($page['properties'][$property][$type] ?? []) as $text) {
             $value .= $text['plain_text'] ?? $text['text']['content'] ?? '';
         }
 

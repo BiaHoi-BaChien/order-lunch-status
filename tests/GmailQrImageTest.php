@@ -34,6 +34,23 @@ $image = $gmail->extractQrImage('message-id', $message);
 assertSame('qr-image', $image['data']);
 assertSame('image/png', $image['mime_type']);
 
+// 添付画像が参照元のHTMLより先に現れても、ロゴではなく同じQR画像を選ぶ。
+$message['payload']['parts'] = array_reverse($message['payload']['parts']);
+assertSame($image, $gmail->extractQrImage('message-id', $message));
+
+$embedded = [
+    'mimeType' => 'text/html',
+    'body' => ['data' => base64Url('<img title="QR" src="data:image/png;base64,cXI=">')],
+];
+assertSame('qr', $gmail->extractQrImage('message-id', ['payload' => $embedded])['data']);
+$message['payload']['parts'][] = $embedded;
+try {
+    $gmail->extractQrImage('message-id', $message);
+    throw new LogicException('複数のQR画像から1件を選択しました');
+} catch (RuntimeException $e) {
+    assertSame('メールのQR画像を一意に特定できません', $e->getMessage());
+}
+
 $externalUrl = 'https://img.vietqr.io/image/test.png?amount=80000';
 $externalImage = $gmail->extractQrImage('message-id', [
     'payload' => [

@@ -28,9 +28,8 @@ final class MailParser
         if (preg_match('/\[(\d{4}-\d{1,2}-\d{1,2})\]/u', mb_convert_kana($text, 'a', 'UTF-8'), $date) !== 1) {
             throw new RuntimeException('注文日付を抽出できません');
         }
-        $dateAnswer = $date[1];
 
-        $ticketNo = trim((string) $this->answerFor($text, ['お弁当券ナンバー']));
+        $ticketNo = $this->answerFor($text, ['お弁当券ナンバー']) ?? '';
         if ($ticketNo === '') {
             throw new RuntimeException('お弁当ナンバーを抽出できません');
         }
@@ -44,24 +43,23 @@ final class MailParser
         if (preg_match('/^\s*([SML])\b/iu', $sizeAnswer, $sizeMatch) !== 1) {
             throw new RuntimeException('サイズを抽出できません');
         }
-        $size = strtoupper($sizeMatch[1]);
 
-        $note = $this->answerFor($text, ['その他の要望']) ?? '';
-        if ($note !== '') {
-            $note = 'その他の要望: ' . $note;
-        }
-        $customization = $this->answerFor($text, ['カスタマイズ']);
-        if ($customization !== null && trim($customization) !== '') {
-            $note = $this->appendNote($note, 'カスタマイズ: ' . $customization);
+        $notes = [];
+        foreach (['その他の要望', 'カスタマイズ'] as $label) {
+            $answer = $this->answerFor($text, [$label]);
+            if ($answer !== null && $answer !== '') {
+                $notes[] = $label . ': ' . $answer;
+            }
         }
 
         return [
-            'date' => $this->parseJapaneseDate($dateAnswer, $receivedAt),
+            'date' => $this->parseJapaneseDate($date[1], $receivedAt),
             'ticket_no' => $ticketNo,
             'item_name' => $itemName,
-            'size' => $size,
-            'note' => $note,
-            'warn_previous_year' => $this->isPreviousYearWarning($dateAnswer, $receivedAt),
+            'size' => strtoupper($sizeMatch[1]),
+            'note' => implode('、', $notes),
+            // 松屋の注文日は年付き。従来の戻り値との互換性のためキーを残す。
+            'warn_previous_year' => false,
             'mapped_fields' => $this->extractMappedFields($text),
         ];
     }
@@ -92,7 +90,7 @@ final class MailParser
             throw new RuntimeException('RAMEN KIMURAのメニューを抽出できません');
         }
 
-        $amount = trim((string) $this->answerFor($text, ['合計金額']));
+        $amount = $this->answerFor($text, ['合計金額']) ?? '';
         if ($amount === '') {
             throw new RuntimeException('RAMEN KIMURAの合計金額を抽出できません');
         }
@@ -436,31 +434,12 @@ final class MailParser
         $fields = [];
         foreach ($this->mappedFields as $mapping) {
             $answer = $this->answerFor($text, $mapping['mail_labels']);
-            if ($answer === null) {
-                continue;
-            }
-
-            $value = $this->normalizeText($answer);
-            if ($value !== '') {
-                $fields[$mapping['key']] = $value;
+            if ($answer !== null && $answer !== '') {
+                $fields[$mapping['key']] = $answer;
             }
         }
 
         return $fields;
-    }
-
-    private function appendNote(string $note, string $addition): string
-    {
-        $note = $this->normalizeText($note);
-        $addition = $this->normalizeText($addition);
-        if ($addition === '') {
-            return $note;
-        }
-        if ($note === '') {
-            return $addition;
-        }
-
-        return $note . '、' . $addition;
     }
 
     private function normalizeMenuText(string $value): string
@@ -469,38 +448,6 @@ final class MailParser
         $value = preg_replace('/\s+（/u', '（', $value) ?? $value;
 
         return $this->normalizeText($value);
-    }
-
-    private function isPreviousYearWarning(string $value, DateTimeImmutable $receivedAt): bool
-    {
-        $normalizedValue = mb_convert_kana($value, 'a', 'UTF-8');
-        if (!preg_match('/(\d{1,2})月/u', $normalizedValue, $m)) {
-            return false;
-        }
-
-        return (int) $receivedAt->format('n') === 1 && (int) $m[1] === 12;
-    }
-
-    /**
-     * @param mixed $value
-     * @param list<string> $default
-     * @return list<string>
-     */
-    private function stringList(mixed $value, array $default): array
-    {
-        if (!is_array($value)) {
-            return $default;
-        }
-
-        $items = array_values(array_filter(
-            array_map(
-                static fn (mixed $item): string => is_scalar($item) ? trim((string) $item) : '',
-                $value
-            ),
-            static fn (string $item): bool => $item !== ''
-        ));
-
-        return $items === [] ? $default : $items;
     }
 
     /**
@@ -515,12 +462,18 @@ final class MailParser
 
         $mappings = [];
         foreach ($value as $mapping) {
-            if (!is_array($mapping)) {
+            if (!is_array($mapping) || !is_array($mapping['mail_labels'] ?? null)) {
                 continue;
             }
 
             $key = trim((string) ($mapping['key'] ?? ''));
-            $labels = $this->stringList($mapping['mail_labels'] ?? null, []);
+            $labels = [];
+            foreach ($mapping['mail_labels'] as $label) {
+                $label = is_scalar($label) ? trim((string) $label) : '';
+                if ($label !== '') {
+                    $labels[] = $label;
+                }
+            }
             if ($key !== '' && $labels !== []) {
                 $mappings[] = [
                     'key' => $key,

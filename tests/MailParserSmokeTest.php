@@ -48,6 +48,17 @@ assertSame('キムチ牛めし B券', $newMatsuyaOrder['item_name']);
 assertSame('S', $newMatsuyaOrder['size']);
 assertSame('その他の要望: なし、カスタマイズ: ネギ抜き,つゆ多め', $newMatsuyaOrder['note']);
 
+foreach (['', 'カスタマイズ: 甘口', 'その他の要望: 0'] as $note) {
+    $body = "[2026-12-31]\nお弁当券ナンバー: 1234\nメニュー: カレー\nサイズ: M\n{$note}";
+    $order = $parser->parseOrderConfirmation([
+        'internalDate' => (string) (strtotime('2027-01-01') * 1000),
+        'payload' => ['mimeType' => 'text/plain', 'body' => ['data' => base64Url($body)]],
+    ]);
+    assertSame('2026-12-31', $order['date']);
+    assertSame(false, $order['warn_previous_year']);
+    assertSame($note, $order['note']);
+}
+
 $multipartMatsuyaOrder = $parser->parseOrderConfirmation([
     'payload' => [
         'mimeType' => 'multipart/alternative',

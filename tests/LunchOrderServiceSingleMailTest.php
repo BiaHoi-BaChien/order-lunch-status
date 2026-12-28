@@ -204,6 +204,9 @@ $matsuyaReceipt = testMessage('【松屋】お弁当注文受付確認', '9月22
     'matsuya-receipt' => $matsuyaReceipt,
     'old-matsuya-order' => testMessage('フォームにご記入いただきありがとうございます', $matsuyaBody, 'forms-receipts-noreply@google.com'),
     'kimura' => $kimuraMail,
+], mappings: [
+    ['key' => 'custom', 'mail_labels' => ['カスタマイズ'], 'notion_property' => 'カスタマイズ'],
+    ['key' => 'request', 'mail_labels' => ['その他の要望'], 'notion_property' => '品名', 'notion_type' => 'title'],
 ]);
 $result = $service->run();
 assertSame(0, $result['errors']);
@@ -213,6 +216,8 @@ assertSame(1, $result['receipt_success']);
 $properties = $notion->pages['2026-09-22']['properties'];
 assertSame('受付済', $properties['状況']['select']['name']);
 assertSame('松屋', $properties['お店']['select']['name']);
+// 追加項目は反映し、設定と重複する品名は固定の注文内容を優先する。
+assertSame('ネギ抜き', $properties['カスタマイズ']['rich_text'][0]['text']['content']);
 assertSame('牛めし', $properties['品名']['title'][0]['text']['content']);
 assertSame('S', $properties['サイズ']['select']['name']);
 assertSame('その他の要望: なし、カスタマイズ: ネギ抜き', $properties['備考']['rich_text'][0]['text']['content']);
@@ -558,6 +563,20 @@ assertSame('受付済', $notion->pages['2026-11-18']['properties']['状況']['se
 assertSame(2, count($notion->updates));
 assertSame([], $gmail->labels);
 
+// 直近の注文では、登録済みで状況が空の日とレコードがない日を区別する。
+[$service, , $notion] = fixture([]);
+$today = date('Y-m-d');
+$page = orderPage($today);
+unset($page['properties']['状況']);
+$page['properties']['品名']['title'] = [['plain_text' => '牛'], ['text' => ['content' => 'めし']]];
+$page['properties']['備考']['rich_text'] = [['text' => ['content' => 'ネギ']], ['plain_text' => '抜き']];
+$notion->pages = [$today => $page];
+$recent = $service->run()['recent_orders'];
+assertSame('未設定', $recent[0]['status']);
+assertSame('牛めし', $recent[0]['item_name']);
+assertSame('ネギ抜き', $recent[0]['note']);
+assertSame('未登録', $recent[1]['status']);
+
 echo "LunchOrderService single-mail test passed\n";
 
 function testMessage(string $subject, string $body, string $sender): array
@@ -586,8 +605,13 @@ function orderPage(string $date, ?string $shop = null, string $status = '未注�
     ]];
 }
 
-function fixture(array $messages, array $pages = [], int $budget = 100, string $processedLabel = 'processed'): array
-{
+function fixture(
+    array $messages,
+    array $pages = [],
+    int $budget = 100,
+    string $processedLabel = 'processed',
+    array $mappings = []
+): array {
     $turnPath = sys_get_temp_dir() . '/kimura-single-mail-' . bin2hex(random_bytes(8)) . '.state';
     register_shutdown_function(static fn () => is_file($turnPath) && unlink($turnPath));
     register_shutdown_function(static fn () => is_file($turnPath . '.korori.state') && unlink($turnPath . '.korori.state'));
@@ -597,7 +621,8 @@ function fixture(array $messages, array $pages = [], int $budget = 100, string $
         '2026-09-22' => orderPage('2026-09-22'),
         '2026-11-18' => orderPage('2026-11-18'),
     ]);
-    $service = new LunchOrderService($gmail, $notion, new MailParser(), new Logger(), [
+    $service = new LunchOrderService($gmail, $notion, new MailParser(['mapped_fields' => $mappings]), new Logger(), [
+        'mail_notion_property_mappings' => $mappings,
         'initial_record_days' => 0,
         'gmail_max_messages_per_run' => $budget,
         'gmail_max_candidates_per_run' => min($budget * 10, 10000),
